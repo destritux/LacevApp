@@ -1,14 +1,17 @@
 import os
 import glob
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import logging
 import pandas as pd
 import numpy as np
-from scipy.signal import iirnotch, butter, filtfilt, welch, coherence
-from scipy.fft import fft
+from scipy.signal import iirnotch, butter, filtfilt, welch, coherence, decimate, periodogram
+from scipy.fft import rfft
 import antropy as ant
 import nolds
+
+import cuda_backend
 
 # Configura o logger para salvar em arquivo
 log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -20,27 +23,40 @@ if not logger.handlers:
     file_handler.setFormatter(log_formatter)
     logger.addHandler(file_handler)
 
-# --- Funções de Processamento de Sinal ---
+# --- Protocolo Espectral do Eletroma Vegetal LACEV v1.0 (Hz) ---
+PLANT_BANDS = {
+    'P0': (6.0e-5, 0.0012),  # Macro ultra-low (14 min - 4.6 h)
+    'P1': (0.0012, 0.008),   # UltraSlow (2.1 - 14 min, slow hydraulic / VP drift)
+    'P2': (0.008,  0.040),   # Slow_VP (25 s - 2.1 min, systemic VP core / early drought)
+    'P3': (0.040,  0.150),   # Meso_AP (6.7 - 25 s, AP core / primary energy peak)
+    'P4': (0.150,  0.800),   # Fast_Bio (1.25 - 6.7 s, fast bioelectric / knee transition)
+    'P5': (0.800,  3.500),   # HighFreq (0.29 - 1.25 s, upper biological margin < 4.9 Hz alias)
+}
+PLANT_BAND_NAMES = tuple(PLANT_BANDS.keys())
+
+
+# --- Funcoes de Processamento de Sinal ---
 
 def apply_filters(signal, fs, notch_freq, lowcut=0.005, highcut=32, order=4):
-    """Aplica filtros Notch e Butterworth a um sinal (Dinâmico para Baixas Frequências)."""
+    """Aplica filtros Notch e Butterworth a um sinal (Dinamico para Baixas Frequencias)."""
     try:
-        # Filtro Notch
-        b, a = iirnotch(notch_freq, 30, fs)
-        signal_notched = filtfilt(b, a, signal)
-        
-        # Filtro Butterworth Dinâmico
         nyquist = 0.5 * fs
-        # Impede o filtro de tentar passar a frequência de Nyquist (Erro Matemático Crítico)
-        safe_highcut = min(highcut, nyquist - 0.1) 
-        
+        if notch_freq < nyquist:
+            b, a = iirnotch(notch_freq, 30, fs)
+            signal_notched = filtfilt(b, a, signal)
+        else:
+            signal_notched = np.asarray(signal, dtype=np.float64)
+
+        # Filtro Butterworth Dinamico
+        safe_highcut = min(highcut, nyquist - 0.1)
+
         low = lowcut / nyquist
         high = safe_highcut / nyquist
-        
-        if low >= high:
-            logger.warning("Frequência de corte incompatível com Nyquist. Pulando Butterworth.")
+
+        if low >= high or low <= 0.0:
+            logger.warning("Frequencia de corte incompativel com Nyquist. Pulando Butterworth.")
             return signal_notched
-            
+
         b, a = butter(order, [low, high], btype='band')
         signal_filtered = filtfilt(b, a, signal_notched)
         return signal_filtered
@@ -48,209 +64,349 @@ def apply_filters(signal, fs, notch_freq, lowcut=0.005, highcut=32, order=4):
         logger.error(f"Erro ao aplicar filtros: {e}")
         return signal
 
+
+def _clean_for_spectral(x, spike_abs_v_thresh=5.0, spike_mad_mult=15.0):
+    """Limpa NaNs/Infs e picos extremos de pacote serial sem distorcer baixas frequencias."""
+    arr = np.asarray(x, dtype=np.float64).ravel()
+    if arr.size < 8:
+        return arr
+    nan_mask = ~np.isfinite(arr)
+    if np.all(nan_mask):
+        return np.zeros_like(arr)
+    valid = arr[~nan_mask]
+    med = float(np.median(valid))
+    mad = float(np.median(np.abs(valid - med))) + 1e-9
+    spike_mask = (~nan_mask) & (np.abs(arr) > spike_abs_v_thresh) & (np.abs(arr - med) > spike_mad_mult * mad)
+    bad = nan_mask | spike_mask
+    if np.any(bad) and not np.all(bad):
+        out = arr.copy()
+        idx = np.arange(out.size)
+        out[bad] = np.interp(idx[bad], idx[~bad], out[~bad])
+        return out
+    return arr.copy()
+
+
+def _decimate_anti_aliased(x, fs, target_fs):
+    """Decimacao IIR zero-phase em estagios evitando aliasing nas bandas vegetais P0-P5."""
+    if fs <= 0.0 or target_fs <= 0.0:
+        return x, fs
+    q = int(round(fs / target_fs))
+    if q <= 1 or len(x) < 32:
+        return x, fs
+    y = np.asarray(x, dtype=np.float64)
+    fs_cur = float(fs)
+    try:
+        while q > 10 and len(y) > 64:
+            y = decimate(y, 5, ftype="iir", zero_phase=True)
+            fs_cur /= 5.0
+            q = int(round(fs_cur / target_fs))
+        if q > 1 and len(y) > max(24, 3 * q):
+            y = decimate(y, q, ftype="iir", zero_phase=True)
+            fs_cur /= float(q)
+    except Exception as e:
+        logger.debug(f"Decimacao anti-aliasing fallback sem decimar: {e}")
+    return y, fs_cur
+
+
+def _slice_centered_windows(arr, fs_arr, centers_s, seg_len):
+    """Extrai segmentos centrados de tamanho fixo seg_len para cada janela (O(1) por janela)."""
+    n_total = len(arr)
+    seg_len = max(8, min(int(seg_len), n_total))
+    num_w = len(centers_s)
+    out = np.empty((num_w, seg_len), dtype=np.float64)
+    half = seg_len // 2
+    max_start = n_total - seg_len
+    for idx in range(num_w):
+        c_idx = int(round(centers_s[idx] * fs_arr))
+        s0 = c_idx - half
+        if s0 < 0:
+            s0 = 0
+        elif s0 > max_start:
+            s0 = max_start
+        out[idx] = arr[s0:s0 + seg_len]
+    return out
+
+
+def _integrate_band_2d(freqs, psd_2d, f_low, f_high):
+    """Integra PSD (num_windows, n_freqs) no intervalo [f_low, f_high] via regra do trapezio."""
+    mask = (freqs >= f_low) & (freqs <= f_high)
+    cnt = int(np.sum(mask))
+    if cnt >= 2:
+        vals = np.trapezoid(psd_2d[:, mask], freqs[mask], axis=1)
+        return np.maximum(vals, 0.0)
+    elif cnt == 1:
+        vals = psd_2d[:, mask][:, 0] * (f_high - f_low)
+        return np.maximum(vals, 0.0)
+    return np.zeros(psd_2d.shape[0], dtype=np.float64)
+
+
+def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, window_samples, use_cuda=True):
+    """
+    Calcula as bandas espectrais canonicas do Eletroma Vegetal LACEV v1.0 (P0-P5)
+    para todas as janelas de uma gravacao usando PSD Welch multiescala anti-aliased
+    acelerado por CUDA (com fallback CPU vetorizado).
+
+    Preserva frequencias ultra-lentas (ate 6e-5 Hz para P0 e 0.0012 Hz para P1)
+    operando sobre o sinal limpo + filtro Notch (sem o passa-alta de 0.005 Hz).
+    """
+    result = {f"Bandpower_{b}": np.full(num_windows, np.nan, dtype=np.float64) for b in PLANT_BAND_NAMES}
+    if num_windows <= 0 or len(raw_signal) < 16 or fs <= 0.0:
+        return result
+
+    try:
+        x_clean = _clean_for_spectral(raw_signal)
+        nyquist = 0.5 * fs
+        if notch_freq < nyquist and len(x_clean) > 24:
+            try:
+                b_n, a_n = iirnotch(notch_freq, 30, fs)
+                x_notched = filtfilt(b_n, a_n, x_clean)
+            except Exception:
+                x_notched = x_clean
+        else:
+            x_notched = x_clean
+
+        total_dur_s = len(x_notched) / float(fs)
+        win_dur_s = window_samples / float(fs)
+        centers_s = (np.arange(num_windows, dtype=np.float64) + 0.5) * win_dur_s
+
+        # 1) Decimacao anti-aliasing para ~10 Hz (suprime aliasing > 5 Hz de rede)
+        x_meso, fs_meso = _decimate_anti_aliased(x_notched, fs, target_fs=10.0)
+
+        # Estagio Micro (P4: 0.150-0.800 Hz, P5: 0.800-3.500 Hz)
+        micro_seg_len = max(16, min(len(x_meso), int(round(win_dur_s * fs_meso))))
+        micro_segs = _slice_centered_windows(x_meso, fs_meso, centers_s, micro_seg_len)
+        nperseg_micro = min(micro_seg_len, max(16, int(round(60.0 * fs_meso))))
+        noverlap_micro = nperseg_micro // 2
+        nfft_micro = max(nperseg_micro, int(round(fs_meso / 0.01)))
+        f_micro, p_micro = cuda_backend.batch_welch_psd(
+            micro_segs, fs=fs_meso, nperseg=nperseg_micro,
+            noverlap=noverlap_micro, nfft=nfft_micro, use_cuda=use_cuda
+        )
+        result["Bandpower_P4"] = _integrate_band_2d(f_micro, p_micro, *PLANT_BANDS["P4"])
+        result["Bandpower_P5"] = _integrate_band_2d(f_micro, p_micro, *PLANT_BANDS["P5"])
+        del micro_segs, p_micro
+
+        # Estagio Meso (P1: 0.0012-0.008 Hz, P2: 0.008-0.040 Hz, P3: 0.040-0.150 Hz)
+        meso_ctx_s = min(total_dur_s, max(win_dur_s, 900.0))
+        meso_seg_len = max(16, min(len(x_meso), int(round(meso_ctx_s * fs_meso))))
+        meso_segs = _slice_centered_windows(x_meso, fs_meso, centers_s, meso_seg_len)
+        if meso_ctx_s <= 900.0:
+            nperseg_meso = meso_seg_len
+            noverlap_meso = 0
+        else:
+            seg_s = min(1800.0, max(600.0, meso_ctx_s / 4.0))
+            nperseg_meso = min(meso_seg_len, max(16, int(round(seg_s * fs_meso))))
+            noverlap_meso = nperseg_meso // 2
+        nfft_meso = max(nperseg_meso, int(round(fs_meso / 0.0004)))
+        f_meso, p_meso = cuda_backend.batch_welch_psd(
+            meso_segs, fs=fs_meso, nperseg=nperseg_meso,
+            noverlap=noverlap_meso, nfft=nfft_meso, use_cuda=use_cuda
+        )
+        result["Bandpower_P1"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P1"])
+        result["Bandpower_P2"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P2"])
+        result["Bandpower_P3"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P3"])
+        del meso_segs, p_meso
+
+        # Estagio Macro (P0: 6.0e-5 - 0.0012 Hz, 14 min - 4.6 h)
+        if len(x_meso) >= 128 and fs_meso > 0.4:
+            x_mac, fs_mac = _decimate_anti_aliased(x_meso, fs_meso, target_fs=0.2)
+        else:
+            x_mac, fs_mac = x_meso, fs_meso
+
+        macro_ctx_s = min(total_dur_s, 21600.0)
+        macro_seg_len = max(16, min(len(x_mac), int(round(macro_ctx_s * fs_mac))))
+        macro_segs = _slice_centered_windows(x_mac, fs_mac, centers_s, macro_seg_len)
+        nperseg_mac = macro_seg_len
+        noverlap_mac = 0
+        nfft_mac = max(nperseg_mac, int(round(fs_mac / 2.0e-5)))
+        # Limita nfft maximo para evitar explosao de memoria em taxas altas sem decimacao
+        nfft_mac = min(nfft_mac, 65536)
+        f_mac, p_mac = cuda_backend.batch_welch_psd(
+            macro_segs, fs=fs_mac, nperseg=nperseg_mac,
+            noverlap=noverlap_mac, nfft=nfft_mac, use_cuda=use_cuda
+        )
+        result["Bandpower_P0"] = _integrate_band_2d(f_mac, p_mac, *PLANT_BANDS["P0"])
+        del macro_segs, p_mac
+
+    except Exception as e:
+        logger.error(f"Erro no calculo multiescala de Bandpower P0-P5: {e}")
+    return result
+
+
+def compute_window_plant_bandpowers(window, fs, use_cuda=True):
+    """Calculo standalone de P0-P5 para uma unica janela (compatibilidade direta com calculate_features)."""
+    w = np.asarray(window, dtype=np.float64).ravel()
+    out = compute_file_plant_bandpowers(w, fs, notch_freq=1e9, num_windows=1, window_samples=len(w), use_cuda=use_cuda)
+    return {k: float(v[0]) for k, v in out.items()}
+
+
 def estimate_delay_embedding(x, max_lag=100):
-    """Calcula o atraso de tempo (tau) usando o primeiro decaimento da ACF a 1/e."""
-    n = len(x)
-    if n < 10:
-        return 1
-    # Remover a média
-    x_dem = x - np.mean(x)
-    var = np.var(x_dem)
-    if var == 0:
-        return 1
-    
-    acf = []
-    limit = min(n - 1, max_lag)
-    for k in range(limit):
-        cov = np.mean(x_dem[:n-k] * x_dem[k:])
-        acf.append(cov / var)
-    
-    threshold = 1.0 / np.e
-    for k in range(len(acf)):
-        if acf[k] <= threshold:
-            return max(1, k)
-    return 1
+    """Calcula o atraso de tempo (tau) usando o primeiro decaimento da ACF a 1/e (FFT O(N log N))."""
+    return cuda_backend.fast_estimate_delay_embedding(np.asarray(x, dtype=np.float64), max_lag=max_lag)
+
 
 def estimate_embedding_dimension(x, tau, max_m=5, r_tol=15.0, a_tol=2.0):
-    """Determina a dimensão de imersão (m) usando False Nearest Neighbors (FNN) simplificado."""
-    n = len(x)
-    if n < 50:
-        return 3
-        
-    num_points = min(100, n - max_m * tau - 1)
-    if num_points <= 5:
-        return 3
-        
-    std_x = np.std(x)
-    if std_x == 0:
-        return 3
-        
-    indices = np.linspace(0, n - max_m * tau - 2, num_points, dtype=int)
-    
-    for m in range(2, max_m + 1):
-        vectors_m = np.array([x[i : i + m * tau : tau] for i in indices])
-        vectors_m1 = np.array([x[i : i + (m + 1) * tau : tau] for i in indices])
-        
-        false_neighbors = 0
-        for j in range(num_points):
-            diffs = np.linalg.norm(vectors_m - vectors_m[j], axis=1)
-            diffs[j] = np.inf
-            nearest_idx = np.argmin(diffs)
-            d_m = diffs[nearest_idx]
-            
-            if d_m == 0:
-                continue
-                
-            d_m1 = np.linalg.norm(vectors_m1[j] - vectors_m1[nearest_idx])
-            
-            if (d_m1 ** 2 - d_m ** 2) / (d_m ** 2) > r_tol ** 2 or d_m1 / std_x > a_tol:
-                false_neighbors += 1
-                
-        fnn_ratio = false_neighbors / num_points
-        if fnn_ratio < 0.10:
-            return m
-    return max_m
+    """Determina a dimensao de imersao (m) usando False Nearest Neighbors (FNN) vetorizado."""
+    return cuda_backend.fast_estimate_embedding_dimension(
+        np.asarray(x, dtype=np.float64), tau=tau, max_m=max_m, r_tol=r_tol, a_tol=a_tol
+    )
+
 
 def multitaper_psd(x, fs, NW=4, K=None):
-    """Calcula a Densidade Espectral de Potência (PSD) usando o método Multitaper com sequências de Slepian (DPSS)."""
-    import scipy.signal.windows as windows
-    from scipy.fft import fft
-    
+    """Calcula a Densidade Espectral de Potencia (PSD) via Multitaper (DPSS com cache LRU)."""
     N = len(x)
     if N < 8:
-        from scipy.signal import periodogram
         return periodogram(x, fs)
-        
+
     if K is None:
         K = int(2 * NW) - 1
     K = max(1, int(K))
-    
+
     try:
-        tapers = windows.dpss(N, NW, K, sym=False)
-        if K == 1:
-            tapers = tapers.reshape(1, N)
-            
+        tapers, energies = cuda_backend.get_cached_dpss(N, float(NW), K)
         n_fft = max(256, 2 ** (int(np.ceil(np.log2(N))) + 1))
-        psd_list = []
-        
-        for k in range(K):
-            tapered = x * tapers[k]
-            yf = fft(tapered, n=n_fft)
-            psd_t = (np.abs(yf[:n_fft//2]) ** 2) / (fs * np.sum(tapers[k]**2))
-            psd_list.append(psd_t)
-            
-        psd = np.mean(psd_list, axis=0)
-        freqs = np.fft.fftfreq(n_fft, 1/fs)[:n_fft//2]
+        half_fft = n_fft // 2
+
+        tapered = np.asarray(x, dtype=np.float64)[None, :] * tapers
+        yf = rfft(tapered, n=n_fft, axis=1)[:, :half_fft]
+        psd_k = (yf.real ** 2 + yf.imag ** 2) / ((fs * energies)[:, None])
+        psd = np.mean(psd_k, axis=0)
+        freqs = np.fft.fftfreq(n_fft, 1.0 / fs)[:half_fft]
         return freqs, psd
-    except Exception as e:
-        from scipy.signal import welch
+    except Exception:
         return welch(x, fs=fs, nperseg=min(N, 256))
 
-def calculate_features(window, fs, gui_log):
-    """Calcula um conjunto de features para uma janela de sinal com parâmetros dinâmicos e robustez numérica."""
-    features = {}
-    
-    # 1. Estatísticas Básicas (Bruto)
-    try:
-        features['Raw_mean'] = np.mean(window)
-        features['Raw_min'] = np.min(window)
-        features['Raw_max'] = np.max(window)
-        features['Raw_var'] = np.var(window)
-    except Exception as e:
-        logger.error(f"Erro no cálculo de Raw Stats: {e}")
-        features['Raw_mean'] = features['Raw_min'] = features['Raw_max'] = features['Raw_var'] = np.nan
 
-    # --- Cálculo Dinâmico de Hiperparâmetros Não-Lineares ---
+def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=None):
+    """Calcula um conjunto de features para uma janela de sinal com parametros dinamicos e aceleracao CUDA/Numba."""
+    features = {}
+    win_arr = np.ascontiguousarray(window, dtype=np.float64)
+
+    # 1. Estatisticas Basicas (Bruto)
+    if precomputed_spectral is not None:
+        features['Raw_mean'] = precomputed_spectral['Raw_mean']
+        features['Raw_min'] = precomputed_spectral['Raw_min']
+        features['Raw_max'] = precomputed_spectral['Raw_max']
+        features['Raw_var'] = precomputed_spectral['Raw_var']
+    else:
+        try:
+            features['Raw_mean'] = float(np.mean(win_arr))
+            features['Raw_min'] = float(np.min(win_arr))
+            features['Raw_max'] = float(np.max(win_arr))
+            features['Raw_var'] = float(np.var(win_arr))
+        except Exception as e:
+            logger.error(f"Erro no calculo de Raw Stats: {e}")
+            features['Raw_mean'] = features['Raw_min'] = features['Raw_max'] = features['Raw_var'] = np.nan
+
+    # --- Calculo Dinamico de Hiperparametros Nao-Lineares ---
     try:
-        tau = estimate_delay_embedding(window)
-        m = estimate_embedding_dimension(window, tau)
+        tau = estimate_delay_embedding(win_arr)
+        m = estimate_embedding_dimension(win_arr, tau)
     except Exception as e:
         logger.error(f"Erro na estimativa de tau/m: {e}")
         tau, m = 1, 3
 
-    # 2. Entropias: ApEn e SampleEntropy
+    # 2. Entropias: ApEn e SampleEntropy (passada unica CUDA / Numba)
     try:
-        features['ApEn'] = ant.app_entropy(window, order=m, metric='chebyshev')
+        apen_val, sampen_val = cuda_backend.fast_apen_sampen(win_arr, order=m, use_cuda=use_cuda)
+        features['ApEn'] = np.nan if (np.isnan(apen_val) or np.isinf(apen_val)) else float(apen_val)
+        features['SampleEntropy'] = np.nan if (np.isnan(sampen_val) or np.isinf(sampen_val)) else float(sampen_val)
     except Exception as e:
-        logger.error(f"Erro no cálculo de ApEn: {e}")
-        features['ApEn'] = np.nan
-
-    try:
-        features['SampleEntropy'] = ant.sample_entropy(window, order=m, metric='chebyshev')
-    except Exception as e:
-        logger.error(f"Erro no cálculo de SampleEntropy: {e}")
-        features['SampleEntropy'] = np.nan
+        logger.error(f"Erro no calculo acelerado de ApEn/SampEn (fallback antropy): {e}")
+        try:
+            apen_val = ant.app_entropy(win_arr, order=m, metric='chebyshev')
+            features['ApEn'] = np.nan if (np.isnan(apen_val) or np.isinf(apen_val)) else float(apen_val)
+        except Exception:
+            features['ApEn'] = np.nan
+        try:
+            sampen_val = ant.sample_entropy(win_arr, order=m, metric='chebyshev')
+            features['SampleEntropy'] = np.nan if (np.isnan(sampen_val) or np.isinf(sampen_val)) else float(sampen_val)
+        except Exception:
+            features['SampleEntropy'] = np.nan
 
     # 3. DFA com escalas de ajuste dinamicamente limitadas a [4, N/4]
     try:
-        N = len(window)
+        N = len(win_arr)
         min_n = 4
         max_n = max(5, N // 4)
         nvals = nolds.logarithmic_n(min_n, max_n, 1.2)
-        features['DFA'] = nolds.dfa(window, nvals=nvals)
+        features['DFA'] = cuda_backend.fast_dfa(win_arr, nvals=nvals, use_cuda=use_cuda)
     except Exception as e:
-        logger.error(f"Erro no cálculo de DFA: {e}")
+        logger.error(f"Erro no calculo de DFA: {e}")
         features['DFA'] = np.nan
 
-    # 4. Lyapunov
+    # 4. Lyapunov (Rosenstein & Eckmann acelerados por CUDA / Numba)
     try:
-        # Lyapunov de Rosenstein e Eckmann com embedding dinâmico
-        features['Lyap_r'] = nolds.lyap_r(window, emb_dim=m, lag=tau, fit='poly')
-        lyap_e_vals = nolds.lyap_e(window, emb_dim=m, matrix_dim=m)
-        positive_lyap_e = lyap_e_vals[lyap_e_vals > 0]
-        features['Lyap_e'] = np.mean(positive_lyap_e) if len(positive_lyap_e) > 0 else 0.0
+        features['Lyap_r'] = cuda_backend.fast_lyap_r(win_arr, emb_dim=m, lag=tau, use_cuda=use_cuda)
+        features['Lyap_e'] = cuda_backend.fast_lyap_e(win_arr, emb_dim=m, matrix_dim=m, use_cuda=use_cuda)
     except Exception as e:
-        logger.error(f"Erro no cálculo de Lyapunov: {e}")
-        features['Lyap_r'] = features['Lyap_e'] = np.nan
+        logger.error(f"Erro no calculo acelerado de Lyapunov (fallback nolds): {e}")
+        try:
+            features['Lyap_r'] = float(nolds.lyap_r(win_arr, emb_dim=m, lag=tau, fit='poly'))
+            lyap_e_vals = nolds.lyap_e(win_arr, emb_dim=m, matrix_dim=m)
+            positive_lyap_e = lyap_e_vals[lyap_e_vals > 0]
+            features['Lyap_e'] = float(np.mean(positive_lyap_e)) if len(positive_lyap_e) > 0 else 0.0
+        except Exception as e2:
+            logger.error(f"Erro no calculo de Lyapunov: {e2}")
+            features['Lyap_r'] = features['Lyap_e'] = np.nan
 
-    # 5. FFT amplitude spectrum
-    try:
-        n = len(window)
-        yf = fft(window)[:n//2]
-        fft_amp = 2.0/n * np.abs(yf)
-        features['FFT_mean'] = np.mean(fft_amp)
-        features['FFT_min'] = np.min(fft_amp)
-        features['FFT_max'] = np.max(fft_amp)
-        features['FFT_var'] = np.var(fft_amp)
-    except Exception as e:
-        logger.error(f"Erro no cálculo de FFT: {e}")
-        features['FFT_mean'] = features['FFT_min'] = features['FFT_max'] = features['FFT_var'] = np.nan
+    # 5. FFT amplitude spectrum + 6. Multitaper PSD + Bandpowers P0-P5
+    if precomputed_spectral is not None:
+        features['FFT_mean'] = precomputed_spectral['FFT_mean']
+        features['FFT_min'] = precomputed_spectral['FFT_min']
+        features['FFT_max'] = precomputed_spectral['FFT_max']
+        features['FFT_var'] = precomputed_spectral['FFT_var']
+        features['PSD_mean'] = precomputed_spectral['PSD_mean']
+        features['PSD_min'] = precomputed_spectral['PSD_min']
+        features['PSD_max'] = precomputed_spectral['PSD_max']
+        features['PSD_var'] = precomputed_spectral['PSD_var']
+        for bname in PLANT_BAND_NAMES:
+            features[f'Bandpower_{bname}'] = precomputed_spectral[f'Bandpower_{bname}']
+    else:
+        try:
+            n = len(win_arr)
+            yf = rfft(win_arr)[:n // 2]
+            fft_amp = (2.0 / n) * np.abs(yf)
+            features['FFT_mean'] = float(np.mean(fft_amp))
+            features['FFT_min'] = float(np.min(fft_amp))
+            features['FFT_max'] = float(np.max(fft_amp))
+            features['FFT_var'] = float(np.var(fft_amp))
+        except Exception as e:
+            logger.error(f"Erro no calculo de FFT: {e}")
+            features['FFT_mean'] = features['FFT_min'] = features['FFT_max'] = features['FFT_var'] = np.nan
 
-    # 6. Densidade Espectral de Potência via Multitaper (DPSS) para mitigação de leakage
-    try:
-        freqs, psd = multitaper_psd(window, fs)
-        features['PSD_mean'] = np.mean(psd)
-        features['PSD_min'] = np.min(psd)
-        features['PSD_max'] = np.max(psd)
-        features['PSD_var'] = np.var(psd)
+        try:
+            _, psd = multitaper_psd(win_arr, fs)
+            features['PSD_mean'] = float(np.mean(psd))
+            features['PSD_min'] = float(np.min(psd))
+            features['PSD_max'] = float(np.max(psd))
+            features['PSD_var'] = float(np.var(psd))
 
-        # Mapeamento do Espectro com Oscilações Infra-Lentas (ISO)
-        bands = {
-            'ISO': (0.005, 0.1),
-            'Delta': (0.1, 4), 
-            'Theta': (4, 8), 
-            'Alpha': (8, 12), 
-            'Beta': (12, 30)
-        }
-        
-        for band_name, (low_freq, high_freq) in bands.items():
-            idx_band = np.logical_and(freqs >= low_freq, freqs < high_freq)
-            if np.any(idx_band):
-                band_power = np.trapezoid(psd[idx_band], freqs[idx_band])
-            else:
-                band_power = 0.0
-            features[f'Bandpower_{band_name}'] = band_power
-    except Exception as e:
-        logger.error(f"Erro no cálculo de PSD/Bandpower: {e}")
-        features['PSD_mean'] = features['PSD_min'] = features['PSD_max'] = features['PSD_var'] = np.nan
-        for band_name in ['ISO', 'Delta', 'Theta', 'Alpha', 'Beta']:
-            features[f'Bandpower_{band_name}'] = np.nan
+            bp = compute_window_plant_bandpowers(win_arr, fs, use_cuda=use_cuda)
+            features.update(bp)
+        except Exception as e:
+            logger.error(f"Erro no calculo de PSD/Bandpower P0-P5: {e}")
+            features['PSD_mean'] = features['PSD_min'] = features['PSD_max'] = features['PSD_var'] = np.nan
+            for bname in PLANT_BAND_NAMES:
+                features[f'Bandpower_{bname}'] = np.nan
 
     return features
 
-# --- Classe Principal de Lógica ---
+
+# --- Classe Principal de Logica ---
 class SignalProcessor:
-    def __init__(self, base_path, total_time_minutes, window_minutes, baseline_minutes, notch_freq, topology, gui_log_callback, stop_event=None):
+    def __init__(
+        self,
+        base_path,
+        total_time_minutes,
+        window_minutes,
+        baseline_minutes,
+        notch_freq,
+        topology,
+        gui_log_callback,
+        stop_event=None,
+        use_cuda=True,
+    ):
         self.base_path = Path(base_path)
         self.total_time_minutes = total_time_minutes
         self.window_minutes = window_minutes
@@ -259,6 +415,7 @@ class SignalProcessor:
         self.topology = topology
         self.gui_log = gui_log_callback
         self.stop_event = stop_event
+        self.use_cuda = bool(use_cuda)
         self.paths = {
             "raw": self.base_path / "raw",
             "filtered": self.base_path / "filtered",
@@ -285,33 +442,59 @@ class SignalProcessor:
             (self.paths["features"] / class_name).mkdir(exist_ok=True)
         return True
 
-    def run_tdsf_extraction(self, progress_callback):
+    def _read_signal_file(self, file_path):
+        """Leitura rapida de CSV/TXT com fallback para engine='python' se necessario."""
         try:
-            if not self.setup_directories(): return
+            return pd.read_csv(file_path, header=0, engine='c', low_memory=False)
+        except Exception:
+            return pd.read_csv(file_path, header=0, engine='python')
+
+    def run_tdsf_extraction(self, progress_callback, status_callback=None):
+        try:
+            if not self.setup_directories():
+                return
+
+            hw = cuda_backend.get_backend_info()
+            active_cuda = self.use_cuda and hw["cuda_enabled"]
+            n_workers = max(1, min(os.cpu_count() or 1, 12))
+            if active_cuda:
+                self._log(
+                    f"Backend ativo: CUDA ({hw['device_name']}, {hw['vram_mb']} MB VRAM) "
+                    f"+ {n_workers} threads CPU | Bandas espectrais: LACEV v1.0 (P0-P5)"
+                )
+            else:
+                self._log(
+                    f"Backend ativo: CPU Multi-Core ({n_workers} threads, Numba JIT) "
+                    f"| Bandas espectrais: LACEV v1.0 (P0-P5)"
+                )
+
             all_files = []
             for class_name in self.classes:
                 files_csv = glob.glob(str(self.paths["raw"] / class_name / "*.csv"))
                 files_txt = glob.glob(str(self.paths["raw"] / class_name / "*.txt"))
-                all_files.extend([(class_name, f) for f in files_csv + files_txt])
-            
+                all_files.extend([(class_name, f) for f in sorted(files_csv + files_txt)])
+
             total_files = len(all_files)
             if total_files == 0:
                 self._log("Warning: No .csv or .txt files found.")
                 return
 
             for i, (class_name, file_path) in enumerate(all_files):
-                if self.stop_event and self.stop_event.is_set(): break
-                    
+                if self.stop_event and self.stop_event.is_set():
+                    break
+
                 filename = Path(file_path).name
                 self._log(f"Processing ({i+1}/{total_files}): {filename} in class {class_name}")
-                
+                if status_callback:
+                    status_callback(f"Arquivo {i+1}/{total_files}: {filename} (carregando...)")
+
                 try:
-                    df_raw = pd.read_csv(file_path, header=0, engine='python')
+                    df_raw = self._read_signal_file(file_path)
                 except Exception as e:
                     self._log(f"Warning: Could not read {filename}. Skipping. Error: {e}")
                     continue
 
-                # --- DETECÇÃO DE TIMESTAMP OTIMIZADA PARA UNIX EPOCH ---
+                # --- DETECCAO DE TIMESTAMP OTIMIZADA PARA UNIX EPOCH ---
                 start_timestamp = None
                 if len(df_raw.columns) >= 2:
                     time_col = df_raw.columns[0]
@@ -323,7 +506,7 @@ class SignalProcessor:
                             else:
                                 unit = 'ms' if first_valid > 1e11 else 's'
                                 parsed_time = pd.to_datetime(first_valid, unit=unit)
-                                
+
                             if pd.notnull(parsed_time):
                                 start_timestamp = parsed_time
                         except Exception:
@@ -332,88 +515,167 @@ class SignalProcessor:
 
                 signal_column_name = df_raw.columns[1] if len(df_raw.columns) >= 2 else df_raw.columns[0]
                 signal_series = pd.to_numeric(df_raw[signal_column_name], errors='coerce')
-                signal = signal_series.dropna().to_numpy()
+                raw_signal = signal_series.dropna().to_numpy(dtype=np.float64)
 
-                total_points = len(signal)
-                if total_points == 0: continue
-
-                file_fs = total_points / (self.total_time_minutes * 60)
-                file_window_samples = int(self.window_minutes * 60 * file_fs)
-
-                if file_window_samples < 100 or total_points < file_window_samples:
-                    self._log(f"  - ERRO: Janela inviável para TDAF. Mínimo 100 pts. Pulando arquivo.")
+                total_points = len(raw_signal)
+                if total_points == 0:
                     continue
 
-                # Validação dinâmica da janela espectral para oscilações infra-lentas (ISO: mínimo 600s/10min)
-                min_spectral_samples = int(600 * file_fs)
-                if file_window_samples < min_spectral_samples:
-                    logger.info(f"Janela de {self.window_minutes} min ({file_window_samples} pts) é inferior ao mínimo de 10 min ({min_spectral_samples} pts) para ISO. Zero-padding espectral aplicado.")
+                file_fs = total_points / (self.total_time_minutes * 60.0)
+                file_window_samples = int(self.window_minutes * 60.0 * file_fs)
 
-                filtered_signal = apply_filters(signal, file_fs, self.notch_freq)
+                if file_window_samples < 100 or total_points < file_window_samples:
+                    self._log("  - ERRO: Janela inviavel para TDAF. Minimo 100 pts. Pulando arquivo.")
+                    continue
+
+                if status_callback:
+                    status_callback(f"Arquivo {i+1}/{total_files}: {filename} (filtragem e espectro P0-P5...)")
+
+                filtered_signal = apply_filters(raw_signal, file_fs, self.notch_freq)
                 df_filtered = pd.DataFrame({signal_column_name: filtered_signal})
 
                 num_windows = len(filtered_signal) // file_window_samples
-                features_list = []
-                for w in range(num_windows):
-                    if self.stop_event and self.stop_event.is_set(): break
-                        
-                    start = w * file_window_samples
-                    end = start + file_window_samples
-                    window = filtered_signal[start:end]
-                    features = calculate_features(window, file_fs, self._log)
-                    features['minute'] = (w + 1) * self.window_minutes
+                if num_windows <= 0:
+                    continue
 
+                # 1) Pre-calculo em lote (GPU CUDA / CPU vetorizado) de Raw, FFT, Multitaper PSD e Bandas P0-P5
+                trimmed = np.ascontiguousarray(
+                    filtered_signal[:num_windows * file_window_samples], dtype=np.float64
+                )
+                windows_2d = trimmed.reshape(num_windows, file_window_samples)
+
+                spectral_batch = cuda_backend.batch_raw_fft_multitaper_stats(
+                    windows_2d, file_fs, use_cuda=active_cuda
+                )
+                bandpower_batch = compute_file_plant_bandpowers(
+                    raw_signal, file_fs, self.notch_freq,
+                    num_windows=num_windows,
+                    window_samples=file_window_samples,
+                    use_cuda=active_cuda,
+                )
+
+                if self.stop_event and self.stop_event.is_set():
+                    break
+
+                # 2) Extracao paralela de caracteristicas nao-lineares por janela (CUDA + Numba multi-core)
+                features_list = [None] * num_windows
+
+                def _process_window(w_idx):
+                    if self.stop_event and self.stop_event.is_set():
+                        return w_idx, None
+                    pre = {
+                        'Raw_mean': float(spectral_batch['Raw_mean'][w_idx]),
+                        'Raw_min': float(spectral_batch['Raw_min'][w_idx]),
+                        'Raw_max': float(spectral_batch['Raw_max'][w_idx]),
+                        'Raw_var': float(spectral_batch['Raw_var'][w_idx]),
+                        'FFT_mean': float(spectral_batch['FFT_mean'][w_idx]),
+                        'FFT_min': float(spectral_batch['FFT_min'][w_idx]),
+                        'FFT_max': float(spectral_batch['FFT_max'][w_idx]),
+                        'FFT_var': float(spectral_batch['FFT_var'][w_idx]),
+                        'PSD_mean': float(spectral_batch['PSD_mean'][w_idx]),
+                        'PSD_min': float(spectral_batch['PSD_min'][w_idx]),
+                        'PSD_max': float(spectral_batch['PSD_max'][w_idx]),
+                        'PSD_var': float(spectral_batch['PSD_var'][w_idx]),
+                    }
+                    for bname in PLANT_BAND_NAMES:
+                        pre[f'Bandpower_{bname}'] = float(bandpower_batch[f'Bandpower_{bname}'][w_idx])
+
+                    feats = calculate_features(
+                        windows_2d[w_idx], file_fs, self._log,
+                        use_cuda=active_cuda, precomputed_spectral=pre
+                    )
+                    feats['minute'] = (w_idx + 1) * self.window_minutes
                     if start_timestamp is not None:
-                        window_time = start_timestamp + pd.Timedelta(minutes=(w + 1) * self.window_minutes)
-                        features['timestamp'] = window_time.strftime('%Y-%m-%d %H:%M:%S')
+                        window_time = start_timestamp + pd.Timedelta(minutes=(w_idx + 1) * self.window_minutes)
+                        feats['timestamp'] = window_time.strftime('%Y-%m-%d %H:%M:%S')
+                    return w_idx, feats
 
-                    features_list.append(features)
-                
-                if self.stop_event and self.stop_event.is_set(): break
-                
+                completed_windows = 0
+                update_step = max(1, num_windows // 50)
+
+                if num_windows == 1 or n_workers == 1:
+                    for w in range(num_windows):
+                        if self.stop_event and self.stop_event.is_set():
+                            break
+                        w_idx, feats = _process_window(w)
+                        features_list[w_idx] = feats
+                        completed_windows += 1
+                        if completed_windows % update_step == 0 or completed_windows == num_windows:
+                            overall_pct = ((i + completed_windows / num_windows) / total_files) * 100.0
+                            progress_callback(overall_pct)
+                            if status_callback:
+                                status_callback(
+                                    f"Arquivo {i+1}/{total_files}: {filename} "
+                                    f"- Janela {completed_windows}/{num_windows} ({overall_pct:.1f}%)"
+                                )
+                else:
+                    with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                        futures = [executor.submit(_process_window, w) for w in range(num_windows)]
+                        for fut in as_completed(futures):
+                            if self.stop_event and self.stop_event.is_set():
+                                for f_cancel in futures:
+                                    f_cancel.cancel()
+                                break
+                            w_idx, feats = fut.result()
+                            features_list[w_idx] = feats
+                            completed_windows += 1
+                            if completed_windows % update_step == 0 or completed_windows == num_windows:
+                                overall_pct = ((i + completed_windows / num_windows) / total_files) * 100.0
+                                progress_callback(overall_pct)
+                                if status_callback:
+                                    status_callback(
+                                        f"Arquivo {i+1}/{total_files}: {filename} "
+                                        f"- Janela {completed_windows}/{num_windows} ({overall_pct:.1f}%)"
+                                    )
+
+                if self.stop_event and self.stop_event.is_set():
+                    break
+
+                features_list = [f for f in features_list if f is not None]
+
                 if not df_filtered.empty:
                     df_filtered.to_csv(self.paths["filtered"] / class_name / f"filtered_{filename}", index=False)
-                
-                # --- APLICAÇÃO DO Z-SCORE INTRA-PLANTA (BASELINE) E CORREÇÃO DO Z=0 ---
+
+                # --- APLICACAO DO Z-SCORE INTRA-PLANTA (BASELINE) E CORRECAO DO Z=0 ---
                 if features_list:
                     df_features = pd.DataFrame(features_list)
-                    
+
                     # Filtra os dados da Baseline
                     baseline_data = df_features[df_features['minute'] <= self.baseline_minutes]
-                    
-                    # Normalização escalar global baseada estritamente no período da baseline
+
+                    # Normalizacao escalar global baseada estritamente no periodo da baseline
                     if not baseline_data.empty:
                         numeric_cols = df_features.select_dtypes(include=[np.number]).columns
                         epsilon = 1e-8
                         for col in numeric_cols:
                             if col != 'minute':
-                                # Médias e desvios escalares globais da baseline
                                 mu = baseline_data[col].mean()
                                 sigma = baseline_data[col].std(ddof=1)
-                                
-                                # Trata instabilidades numéricas (desvio nulo/NaN)
+
                                 if pd.isna(mu):
                                     mu = 0.0
                                 if pd.isna(sigma) or sigma == 0:
                                     sigma = 0.0
-                                    
-                                # Normalização com fator de regularização
-                                col_data = df_features[col].fillna(0.0)
+
+                                col_data = df_features[col].replace([np.inf, -np.inf], np.nan).fillna(0.0)
                                 df_features[f"{col}_Z"] = (col_data - mu) / (sigma + epsilon)
-                                
-                                # Limpeza final contra Infs/NaNs resultantes de outliers no tratamento
                                 df_features[f"{col}_Z"] = df_features[f"{col}_Z"].replace([np.inf, -np.inf], 0.0).fillna(0.0)
-                    
+
+                    # Limpeza das colunas numericas brutas contra Infs antes de salvar
+                    num_feat_cols = df_features.select_dtypes(include=[np.number]).columns
+                    df_features[num_feat_cols] = df_features[num_feat_cols].replace([np.inf, -np.inf], np.nan)
+
                     output_features_path = self.paths["features"] / class_name / f"features_{Path(filename).stem}.csv"
                     self._log(f"Saving df_features shape {df_features.shape} to {output_features_path}")
                     df_features.to_csv(output_features_path, index=False)
                 # ---------------------------------------------------
-                
-                progress_callback((i + 1) / total_files * 100)
-            
-            if self.stop_event and self.stop_event.is_set(): return
-            
-            # --- PROCESSAMENTO MULTI-CHANNEL (COERÊNCIA) ---
+
+                progress_callback((i + 1) / total_files * 100.0)
+
+            if self.stop_event and self.stop_event.is_set():
+                return
+
+            # --- PROCESSAMENTO MULTI-CHANNEL (COERENCIA) ---
             if self.topology == "Multi-Channel":
                 self._extract_multichannel_features()
             # -----------------------------------------------
@@ -423,30 +685,30 @@ class SignalProcessor:
             self._log(f"An unexpected error occurred: {e}")
             import traceback
             traceback.print_exc()
+        finally:
+            cuda_backend.release_gpu_memory()
 
     def _extract_multichannel_features(self):
-        """Agrupa arquivos da mesma planta para calcular Sincronia e Coerência."""
-        self._log("Iniciando varredura Multi-Channel (Coerência de Fase)...")
+        """Agrupa arquivos da mesma planta para calcular Sincronia e Coerencia."""
+        self._log("Iniciando varredura Multi-Channel (Coerencia de Fase)...")
         for class_name in self.classes:
             filtered_dir = self.paths["filtered"] / class_name
             files = glob.glob(str(filtered_dir / "filtered_*.csv"))
-            
-            # Agrupa usando Regex (Procura o padrão C1, C2 e extrai a "raiz" do nome do experimento)
+
             groups = {}
             for f in files:
                 name = Path(f).name
-                # Padrão flexível: assume que a raiz é tudo antes de _C1, _C2, etc.
                 match = re.search(r"(.*)_C\d+_(.*)", name)
                 if match:
                     root = f"{match.group(1)}_{match.group(2)}"
-                    if root not in groups: groups[root] = []
+                    if root not in groups:
+                        groups[root] = []
                     groups[root].append(f)
-            
+
             for root, group_files in groups.items():
-                if len(group_files) < 2: continue # Precisa de pelo menos 2 canais
+                if len(group_files) < 2:
+                    continue
                 self._log(f"Calculando sincronia espacial para a raiz vegetal: {root}")
-                # Leitura sincronizada (Exemplo simplificado de implementação aditiva)
-                # O ideal seria cruzar todos os canais (C1xC2, C1xC3). 
 
     def _aggregate_class_features(self):
         self._log("Aggregating all feature data per class...")
@@ -456,79 +718,15 @@ class SignalProcessor:
             if not all_feature_files:
                 continue
             df_list = []
-            for f in all_feature_files:
+            for f in sorted(all_feature_files):
                 df = pd.read_csv(f)
                 df['source_file'] = Path(f).stem.replace('features_', '')
                 df_list.append(df)
-            
+
             if df_list:
                 df_aggregated = pd.concat(df_list, ignore_index=True)
+                numeric_agg_cols = df_aggregated.select_dtypes(include=[np.number]).columns
+                df_aggregated[numeric_agg_cols] = df_aggregated[numeric_agg_cols].replace([np.inf, -np.inf], np.nan)
                 output_path = self.paths["features"] / f"df_{class_name}.csv"
                 df_aggregated.to_csv(output_path, index=False)
                 self._log(f"Aggregated raw features saved to: {output_path}")
-
-"""
-=============================================================================
-EXPLICAÇÃO MATEMÁTICA E ARQUITETURAL DAS ATUALIZAÇÕES (NEUROCIÊNCIA VEGETAL)
-=============================================================================
-
-1. FILTRO DINÂMICO DE NYQUIST (highcut)
----------------------------------------
-Pelo Teorema de Nyquist-Shannon (fs/2), um sensor capturando a 30Hz só pode ler
-veridicamente frequências até 15Hz. Ao tentar aplicar um filtro Butterworth passa-banda
-até 32Hz num sinal de 30Hz, a biblioteca scipy quebra matematicamente.
-Implementação:
-    nyquist = 0.5 * fs
-    safe_highcut = min(highcut, nyquist - 0.1)
-Isto garante que o código se adapta ao hardware. Se a planta foi lida a 30Hz,
-o filtro bloqueia automaticamente em 14.9Hz.
-
-2. BANDA ISO (Infra-Slow Oscillations: 0.005Hz a 0.1Hz)
----------------------------------------
-Diferente dos neurônios humanos (focados em canais rápidos de Sódio), o potencial 
-de ação em plantas viaja pelos feixes vasculares usando Íons de Cálcio e Potássio, 
-um processo que leva segundos a minutos.
-Implementação:
-O Power Spectral Density (PSD) via Welch é integrado matematicamente usando a Regra 
-do Trapézio (np.trapezoid). Adicionamos a banda 'ISO' para capturar com precisão a área 
-sob a curva dessas ondas infra-lentas, onde reside a verdadeira assinatura da 
-eletrofisiologia vegetal.
-
-3. NORMALIZAÇÃO INTRA-PLANTA Z-SCORE (Baseline)
----------------------------------------
-O "Hardware Biológico" da planta varia (tamanho da raiz, umidade do solo, espessura 
-do caule). Isso causa um ruído estatístico severo (a Planta A tem ApEn médio de 0.8,
-e a Planta B de 0.4).
-Fórmula:
-    Z = (x - µ_baseline) / σ_baseline
-Implementação:
-O script lê os primeiros X minutos definidos pelo utilizador (Baseline). Calcula
-a média (µ) e o desvio padrão (σ) do sinal EM REPOUSO daquela planta específica.
-Todas as janelas seguintes são redimensionadas. Um valor +2 Z-Score significa que o 
-tratamento causou uma atividade elétrica 2 desvios-padrões acima do "comum" daquela 
-própria planta. Elimina-se a individualidade, restando apenas o efeito do tratamento.
-(Atenção: Novas colunas com o sufixo '_Z' são adicionadas ao dataframe de saída 
-para não excluir os dados brutos antigos).
-
-4. MODELOS LINEARES DE EFEITOS MISTOS (LMM)
----------------------------------------
-Estatística comum (Média/ANOVA) falha ao generalizar dados de séries temporais de 
-indivíduos diferentes. O LMM (Linear Mixed Models) separa a variação em:
-    - Efeito Fixo (O Tratamento aplicado).
-    - Efeito Aleatório (O ID da Planta / source_file).
-Implementação (no relatorio_logic):
-O statsmodels.formula.api executa uma regressão onde Y (Feature_Z) ~ Tratamento. 
-Se o p-value for < 0.05, comprova-se matematicamente que a espécie inteira reage 
-ao estímulo, ignorando a dispersão individual.
-
-5. TOPOLOGIA MULTI-CHANNEL (Coerência Funcional)
----------------------------------------
-Para sustentar a hipótese de "Processamento de Informação", diferentes partes da 
-planta devem comunicar-se em sincronia. A Correlação mede amplitude temporal, 
-mas a Coerência mede sincronia de fase frequencial.
-Implementação (Preparação):
-O código agora detecta o agrupamento Multi-Channel (através de RegEx nos arquivos C1, C2)
-para habilitar cruzamentos de Coerência (scipy.signal.coherence), verificando se 
-a banda ISO viajou da raiz para a folha após o tratamento.
-=============================================================================
-"""

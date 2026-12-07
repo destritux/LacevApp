@@ -12,6 +12,7 @@ import matplotlib.dates as mdates
 
 logger = logging.getLogger(__name__)
 
+
 def setup_plot_style(dark=True):
     if dark:
         sns.set_theme(style="darkgrid", rc={
@@ -28,7 +29,8 @@ def setup_plot_style(dark=True):
         })
         return "_light"
 
-# --- Mapeamento de features ---
+
+# --- Mapeamento de features (Protocolo Espectral LACEV v1.0: P0-P5) ---
 feature_map = {
     'ApEn': ['ApEn', 'ApEn_Z', 'SampleEntropy', 'SampleEntropy_Z'],
     'DFA': ['DFA', 'DFA_Z'],
@@ -36,10 +38,33 @@ feature_map = {
     'Raw_Stats': ['Raw_mean', 'Raw_mean_Z', 'Raw_min', 'Raw_min_Z', 'Raw_max', 'Raw_max_Z', 'Raw_var', 'Raw_var_Z'],
     'FFT_Stats': ['FFT_mean', 'FFT_mean_Z', 'FFT_min', 'FFT_min_Z', 'FFT_max', 'FFT_max_Z', 'FFT_var', 'FFT_var_Z'],
     'PSD_Stats': ['PSD_mean', 'PSD_mean_Z', 'PSD_min', 'PSD_min_Z', 'PSD_max', 'PSD_max_Z', 'PSD_var', 'PSD_var_Z'],
-    'Bandpower': ['Bandpower_ISO', 'Bandpower_ISO_Z', 'Bandpower_Delta', 'Bandpower_Delta_Z', 'Bandpower_Theta', 'Bandpower_Theta_Z', 'Bandpower_Alpha', 'Bandpower_Alpha_Z', 'Bandpower_Beta', 'Bandpower_Beta_Z'],
-    'Z_Scores': ['Raw_mean_Z', 'Raw_min_Z', 'Raw_max_Z', 'Raw_var_Z', 'ApEn_Z', 'SampleEntropy_Z', 'DFA_Z', 'Lyap_r_Z', 'Lyap_e_Z', 'FFT_mean_Z', 'FFT_min_Z', 'FFT_max_Z', 'FFT_var_Z', 'PSD_mean_Z', 'PSD_min_Z', 'PSD_max_Z', 'PSD_var_Z', 'Bandpower_ISO_Z', 'Bandpower_Delta_Z', 'Bandpower_Theta_Z', 'Bandpower_Alpha_Z', 'Bandpower_Beta_Z'],
-    'ISO': ['Bandpower_ISO', 'Bandpower_ISO_Z']
+    'Bandpower': [
+        'Bandpower_P0', 'Bandpower_P0_Z',
+        'Bandpower_P1', 'Bandpower_P1_Z',
+        'Bandpower_P2', 'Bandpower_P2_Z',
+        'Bandpower_P3', 'Bandpower_P3_Z',
+        'Bandpower_P4', 'Bandpower_P4_Z',
+        'Bandpower_P5', 'Bandpower_P5_Z',
+    ],
+    'Z_Scores': [
+        'Raw_mean_Z', 'Raw_min_Z', 'Raw_max_Z', 'Raw_var_Z',
+        'ApEn_Z', 'SampleEntropy_Z', 'DFA_Z', 'Lyap_r_Z', 'Lyap_e_Z',
+        'FFT_mean_Z', 'FFT_min_Z', 'FFT_max_Z', 'FFT_var_Z',
+        'PSD_mean_Z', 'PSD_min_Z', 'PSD_max_Z', 'PSD_var_Z',
+        'Bandpower_P0_Z', 'Bandpower_P1_Z', 'Bandpower_P2_Z',
+        'Bandpower_P3_Z', 'Bandpower_P4_Z', 'Bandpower_P5_Z',
+    ],
+    # Mantido para compatibilidade retroativa com CSVs antigos ou chamadas externas
+    'ISO': ['Bandpower_P0', 'Bandpower_P0_Z', 'Bandpower_P1', 'Bandpower_P1_Z', 'Bandpower_P2', 'Bandpower_P2_Z', 'Bandpower_ISO', 'Bandpower_ISO_Z'],
 }
+
+_LEGACY_BANDPOWER_FEATURES = [
+    'Bandpower_ISO', 'Bandpower_ISO_Z',
+    'Bandpower_Delta', 'Bandpower_Delta_Z',
+    'Bandpower_Theta', 'Bandpower_Theta_Z',
+    'Bandpower_Alpha', 'Bandpower_Alpha_Z',
+    'Bandpower_Beta', 'Bandpower_Beta_Z',
+]
 
 # --- Aliases ---
 alias_map = {
@@ -60,22 +85,39 @@ alias_map = {
     'PSD_min': ['PSD_min', 'psd_min'],
     'PSD_max': ['PSD_max', 'psd_max'],
     'PSD_var': ['PSD_var', 'psd_variance', 'psd_var'],
+
+    # Bandas canonicas LACEV v1.0 (P0-P5)
+    'Bandpower_P0': ['Bandpower_P0', 'abp_p0', 'P0', 'abs_P0_Macro'],
+    'Bandpower_P1': ['Bandpower_P1', 'abp_p1', 'P1', 'abs_P1_UltraSlow'],
+    'Bandpower_P2': ['Bandpower_P2', 'abp_p2', 'P2', 'abs_P2_Slow_VP'],
+    'Bandpower_P3': ['Bandpower_P3', 'abp_p3', 'P3', 'abs_P3_Meso_AP'],
+    'Bandpower_P4': ['Bandpower_P4', 'abp_p4', 'P4', 'abs_P4_Fast_Bio'],
+    'Bandpower_P5': ['Bandpower_P5', 'abp_p5', 'P5', 'abs_P5_HighFreq'],
+    'Bandpower_P0_Z': ['Bandpower_P0_Z'],
+    'Bandpower_P1_Z': ['Bandpower_P1_Z'],
+    'Bandpower_P2_Z': ['Bandpower_P2_Z'],
+    'Bandpower_P3_Z': ['Bandpower_P3_Z'],
+    'Bandpower_P4_Z': ['Bandpower_P4_Z'],
+    'Bandpower_P5_Z': ['Bandpower_P5_Z'],
+
+    # Aliases legados preservados para compatibilidade retroativa
     'Bandpower_ISO': ['Bandpower_ISO'],
     'Bandpower_Low': ['Bandpower_Low', 'abp_low'],
     'Bandpower_Delta': ['Bandpower_Delta', 'abp_delta'],
     'Bandpower_Theta': ['Bandpower_Theta', 'abp_theta'],
     'Bandpower_Alpha': ['Bandpower_Alpha', 'abp_alpha'],
     'Bandpower_Beta': ['Bandpower_Beta', 'abp_beta'],
-    
+
     # Aliases Z-Score
     'ApEn_Z': ['ApEn_Z'],
     'SampleEntropy_Z': ['SampleEntropy_Z'],
     'DFA_Z': ['DFA_Z'],
     'Lyap_e_Z': ['Lyap_e_Z'],
     'Raw_var_Z': ['Raw_var_Z'],
-    
+
     'minute': ['minute']
 }
+
 
 def find_first_existing_column(columns, candidates):
     lower_map = {col.lower(): col for col in columns}
@@ -87,7 +129,21 @@ def find_first_existing_column(columns, candidates):
             return lower_map[key]
     return None
 
-def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_scale=False, gui_log_callback=print):
+
+def _load_class_dataframes(class_files, gui_log_callback=print):
+    """Carrega todos os df_*.csv uma unica vez para evitar releituras repetidas em disco."""
+    loaded = []
+    for class_file in sorted(class_files):
+        class_name = Path(class_file).stem.replace('df_', '')
+        try:
+            df = pd.read_csv(class_file)
+            loaded.append((class_file, class_name, df))
+        except Exception as e:
+            gui_log_callback(f"Aviso: Nao foi possivel ler {class_file}. Erro: {e}")
+    return loaded
+
+
+def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_scale=False, gui_log_callback=print, cached_dfs=None):
     features_path = Path(base_path) / "features"
     graphics_path = Path(base_path) / "graphics"
     graphics_path.mkdir(exist_ok=True)
@@ -98,10 +154,15 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
         return
 
     if feature_group not in feature_map:
-        gui_log_callback(f"Erro: Grupo de características desconhecido '{feature_group}'.")
+        gui_log_callback(f"Erro: Grupo de caracteristicas desconhecido '{feature_group}'.")
         return
 
-    features_to_plot = feature_map[feature_group]
+    loaded_dfs = cached_dfs if cached_dfs is not None else _load_class_dataframes(class_files, gui_log_callback)
+    if not loaded_dfs:
+        gui_log_callback(f"Aviso: Nenhum ficheiro valido carregado para o grupo '{feature_group}'.")
+        return
+
+    features_to_plot = list(feature_map[feature_group])
 
     dark_modes_to_run = []
     if 'Escuro' in themes_to_plot:
@@ -109,41 +170,29 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
     if 'Claro' in themes_to_plot:
         dark_modes_to_run.append(False)
 
-    valid_features = []
-    for feature_base_name in features_to_plot:
-        aliases = alias_map.get(feature_base_name, [feature_base_name])
-        found_any = False
-        for class_file in class_files:
-            try:
-                cols = pd.read_csv(class_file, nrows=0).columns
-            except Exception:
-                continue
-            if find_first_existing_column(cols, aliases):
-                found_any = True
-                break
-        
-        if found_any:
-            valid_features.append(feature_base_name)
-        else:
-            msg = f"Aviso: Coluna '{feature_base_name}' não encontrada. Ela será ignorada na plotagem."
-            gui_log_callback(msg)
+    def _filter_valid_features(candidate_list):
+        valid_list = []
+        for feature_base_name in candidate_list:
+            aliases = alias_map.get(feature_base_name, [feature_base_name])
+            found_any = any(find_first_existing_column(df.columns, aliases) is not None for _, _, df in loaded_dfs)
+            if found_any:
+                valid_list.append(feature_base_name)
+        return valid_list
+
+    valid_features = _filter_valid_features(features_to_plot)
+
+    # Compatibilidade retroativa automatica caso o CSV tenha apenas colunas antigas (ISO/Delta/Theta/Alpha/Beta)
+    if not valid_features and feature_group == 'Bandpower':
+        valid_features = _filter_valid_features(_LEGACY_BANDPOWER_FEATURES)
 
     if not valid_features:
-        gui_log_callback(f"Aviso: Nenhuma coluna válida encontrada para o grupo '{feature_group}'.")
+        gui_log_callback(f"Aviso: Nenhuma coluna valida encontrada para o grupo '{feature_group}'.")
         return
 
     features_to_plot = valid_features
 
     minute_aliases = alias_map.get('minute', ['minute'])
-    minute_found = False
-    for class_file in class_files:
-        try:
-            cols = pd.read_csv(class_file, nrows=0).columns
-        except Exception:
-            continue
-        if find_first_existing_column(cols, minute_aliases):
-            minute_found = True
-            break
+    minute_found = any(find_first_existing_column(df.columns, minute_aliases) is not None for _, _, df in loaded_dfs)
     if not minute_found:
         msg = f"Erro: Nenhuma coluna de tempo ('minute') encontrada nos ficheiros. Procuradas: {minute_aliases}."
         gui_log_callback(msg)
@@ -151,7 +200,7 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
 
     for dark_mode in dark_modes_to_run:
         style_suffix = setup_plot_style(dark=dark_mode)
-        gui_log_callback(f"  - A gerar gráfico para '{feature_group}' com tema: {'Escuro' if dark_mode else 'Claro'}")
+        gui_log_callback(f"  - A gerar grafico para '{feature_group}' com tema: {'Escuro' if dark_mode else 'Claro'}")
 
         n_features = len(features_to_plot)
         fig, axes = plt.subplots(n_features, 1, figsize=(15, 5 * n_features), squeeze=False)
@@ -162,50 +211,39 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
             aliases = alias_map.get(feature_base_name, [feature_base_name])
             used_timestamp = False
 
-            for class_file in class_files:
-                class_name = Path(class_file).stem.replace('df_', '')
-                try:
-                    df = pd.read_csv(class_file)
-                except Exception as e:
-                    gui_log_callback(f"Aviso: Não foi possível ler {class_file}. Erro: {e}")
-                    continue
-
+            for class_file, class_name, df in loaded_dfs:
                 minute_col = find_first_existing_column(df.columns, minute_aliases)
                 if not minute_col:
-                    gui_log_callback(f"Erro: coluna de tempo ('minute') não encontrada no ficheiro {class_file}.")
+                    gui_log_callback(f"Erro: coluna de tempo ('minute') nao encontrada no ficheiro {class_file}.")
                     raise ValueError(f"Coluna de tempo ('minute') ausente em {class_file}.")
 
                 x_col = minute_col
-               # if 'timestamp' in df.columns:
-               #     try:
-               #         df['timestamp'] = pd.to_datetime(df['timestamp'])
-               #         x_col = 'timestamp'
-               #         used_timestamp = True
-               #    except Exception:
-               #         pass
-
                 actual_col = find_first_existing_column(df.columns, aliases)
                 if actual_col:
                     try:
-                        sns.lineplot(data=df, x=x_col, y=actual_col, ax=current_ax,
-                                     label=class_name, errorbar='sd')
+                        sns.lineplot(
+                            data=df, x=x_col, y=actual_col, ax=current_ax,
+                            label=class_name, errorbar='sd'
+                        )
                     except Exception as e:
-                        gui_log_callback(f"Não foi possível plotar {actual_col} para {class_name}. Erro: {e}")
+                        gui_log_callback(f"Nao foi possivel plotar {actual_col} para {class_name}. Erro: {e}")
                 else:
-                    gui_log_callback(f"Aviso: coluna para '{feature_base_name}' não encontrada em {class_name}. Procuradas: {aliases}. Pulando este ficheiro.")
+                    gui_log_callback(f"Aviso: coluna para '{feature_base_name}' nao encontrada em {class_name}. Pulando este ficheiro.")
 
             current_ax.set_title(feature_base_name)
-            
+
             if used_timestamp:
                 current_ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
                 current_ax.set_xlabel("Time (HH:MM)")
             else:
                 current_ax.set_xlabel("Time (Minutes)")
-                
+
             current_ax.set_ylabel("Value")
             if log_scale:
-                current_ax.set_yscale('log')
-                current_ax.set_ylabel("Value (Log Scale)")
+                ymin, ymax = current_ax.get_ylim()
+                if ymax > 0:
+                    current_ax.set_yscale('log')
+                    current_ax.set_ylabel("Value (Log Scale)")
             current_ax.legend(title='Class')
 
         plt.tight_layout()
@@ -213,4 +251,4 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
         output_filename = graphics_path / f"TDAF_{feature_group}{log_suffix}{style_suffix}.png"
         plt.savefig(output_filename, dpi=150)
         plt.close(fig)
-        gui_log_callback(f"Gráfico guardado em: {output_filename}")
+        gui_log_callback(f"Grafico guardado em: {output_filename}")

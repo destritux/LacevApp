@@ -5,12 +5,31 @@ import glob
 from PIL import Image
 import scipy.stats
 import scipy.interpolate
+import cuda_backend
+
+def _clean_for_json(data):
+    """Recursively replaces inf, -inf, and nan with None so output is 100% valid JSON (RFC 8259)."""
+    if isinstance(data, float):
+        if np.isnan(data) or np.isinf(data):
+            return None
+        return data
+    elif isinstance(data, (np.floating, np.integer)):
+        val = data.item()
+        if isinstance(val, float) and (np.isnan(val) or np.isinf(val)):
+            return None
+        return val
+    elif isinstance(data, dict):
+        return {k: _clean_for_json(v) for k, v in data.items()}
+    elif isinstance(data, (list, tuple)):
+        return [_clean_for_json(item) for item in data]
+    return data
 
 class TimeSeriesClusterTest:
-    def __init__(self, n_permutations=1000, alpha_local=0.05, min_replicates=3):
+    def __init__(self, n_permutations=1000, alpha_local=0.05, min_replicates=3, use_cuda=True):
         self.n_permutations = n_permutations
         self.alpha_local = alpha_local
         self.min_replicates = min_replicates
+        self.use_cuda = bool(use_cuda)
 
     def _fast_ttest_2groups(self, g1, g2):
         """Welch's independent t-test computed column-wise (vectorized)"""
@@ -116,36 +135,33 @@ class TimeSeriesClusterTest:
         if not obs_clusters:
             return [] # No clusters observed
             
-        # 2. Build Null Distribution via Permutations
+        # 2. Build Null Distribution via Batched Permutations (CUDA / Vectorized CPU + Numba)
         combined = np.concatenate(groups_list, axis=0)
         group_sizes = [len(g) for g in groups_list]
-        null_masses = []
-        
+        total_reps = combined.shape[0]
+
         np.random.seed(42)
-        for _ in range(self.n_permutations):
-            # Shuffle labels by permuting the combined data matrix along axis 0
-            shuffled = np.random.permutation(combined)
-            
-            # Split back into groups
-            shuff_groups = []
-            start = 0
-            for size in group_sizes:
-                shuff_groups.append(shuffled[start:start+size])
-                start += size
-                
-            # Compute stats on permuted groups
-            if len(groups_list) == 2:
-                stat_shuff, p_shuff = self._fast_ttest_2groups(shuff_groups[0], shuff_groups[1])
-            else:
-                stat_shuff, p_shuff = self._fast_anova_multigroups(shuff_groups)
-                
-            shuff_clusters = self.find_clusters(stat_shuff, p_shuff)
-            if shuff_clusters:
-                null_masses.append(max(c['mass'] for c in shuff_clusters))
-            else:
-                null_masses.append(0.0)
-                
-        null_masses = np.array(null_masses)
+        perm_indices = np.empty((self.n_permutations, total_reps), dtype=np.int32)
+        for p_idx in range(self.n_permutations):
+            perm_indices[p_idx] = np.random.permutation(total_reps)
+
+        if len(groups_list) == 2:
+            stats_mat, df_mat = cuda_backend.batch_cpt_ttest_stats(
+                combined, group_sizes[0], perm_indices,
+                min_replicates=self.min_replicates, use_cuda=self.use_cuda
+            )
+            p_mat = 2.0 * (1.0 - scipy.stats.t.cdf(np.abs(stats_mat), df_mat))
+            p_mat[np.isnan(stats_mat)] = np.nan
+        else:
+            df_between = len(groups_list) - 1
+            stats_mat, dfw_mat = cuda_backend.batch_cpt_anova_stats(
+                combined, group_sizes, perm_indices,
+                min_replicates=self.min_replicates, use_cuda=self.use_cuda
+            )
+            p_mat = scipy.stats.f.sf(stats_mat, df_between, dfw_mat)
+            p_mat[np.isnan(stats_mat)] = np.nan
+
+        null_masses = cuda_backend.fast_cluster_max_masses(stats_mat, p_mat, float(self.alpha_local))
         
         # 3. Correct Observed Cluster p-values
         results = []
@@ -164,7 +180,7 @@ class TimeSeriesClusterTest:
         return results
 
 
-def generate_html_report(base_path, experiment_description, gui_log_callback):
+def generate_html_report(base_path, experiment_description, gui_log_callback, use_cuda=True, stop_event=None, progress_callback=None):
     """Gera relatório HTML completo com estatísticas clássicas OLS, resumos CSV na pasta 'results' e gráficos."""
     base_path = Path(base_path)
     features_path = base_path / "features"
@@ -190,6 +206,10 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
         drop_cols = [c for c in df.columns if c.lower().startswith("unnamed")
                      or c.lower() in ["classe", "nameclass", "date"]]
         df = df.drop(columns=drop_cols, errors="ignore")
+
+        # Limpeza robusta contra infs e -infs em colunas numéricas
+        num_cols_df = df.select_dtypes(include=[np.number]).columns
+        df[num_cols_df] = df[num_cols_df].replace([np.inf, -np.inf], np.nan)
 
         all_data[class_name] = df
         
@@ -274,6 +294,12 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                 'PSD_min': 'https://en.wikipedia.org/wiki/Spectral_density',
                 'PSD_max': 'https://en.wikipedia.org/wiki/Spectral_density',
                 'PSD_var': 'https://en.wikipedia.org/wiki/Spectral_density',
+                'Bandpower_P0': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+electrome+spectral+bands',
+                'Bandpower_P1': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+electrome+variation+potential',
+                'Bandpower_P2': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+electrome+variation+potential',
+                'Bandpower_P3': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+action+potential+electrophysiology',
+                'Bandpower_P4': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+electrome+bioelectrical+signaling',
+                'Bandpower_P5': 'https://pubmed.ncbi.nlm.nih.gov/?term=plant+electrome+spectral+analysis',
                 'Bandpower_ISO': 'https://pubmed.ncbi.nlm.nih.gov/?term=infra-slow+oscillations+plants',
                 'Bandpower_Delta': 'https://en.wikipedia.org/wiki/Delta_wave',
                 'Bandpower_Theta': 'https://en.wikipedia.org/wiki/Theta_wave',
@@ -446,16 +472,19 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
         # 1. Séries temporais limpas (agrupadas por minuto para calcular a média dos replicates)
         time_series_data = {}
         for c_name, c_df in all_data.items():
-            num_df = c_df.select_dtypes(include='number')
+            num_df = c_df.select_dtypes(include='number').copy()
+            num_cols_ts = num_df.columns
+            num_df[num_cols_ts] = num_df[num_cols_ts].replace([np.inf, -np.inf], np.nan)
             if 'minute' not in num_df.columns and 'minute' in c_df.columns:
                 num_df['minute'] = c_df['minute']
             c_df_grouped = num_df.groupby('minute', as_index=False).mean()
             c_df_grouped = c_df_grouped.sort_values('minute')
-            c_df_clean = c_df_grouped.replace({np.nan: None})
+            c_df_clean = c_df_grouped.replace([np.inf, -np.inf], np.nan)
+            c_df_clean = c_df_clean.where(pd.notnull(c_df_clean), None)
             time_series_data[c_name] = c_df_clean.to_dict(orient='records')
 
         # 2. Correlação de Pearson (métricas brutas)
-        corr_df = master_df[raw_cols].dropna(how='all').fillna(0)
+        corr_df = master_df[raw_cols].replace([np.inf, -np.inf], np.nan).dropna(how='all').fillna(0)
         if not corr_df.empty:
             corr_matrix = corr_df.corr(method='pearson').fillna(0)
             correlation_data = {
@@ -469,7 +498,9 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
         pca_data = {}
         try:
             pca_df = master_df.copy()
-            pca_df[raw_cols] = pca_df[raw_cols].fillna(pca_df[raw_cols].mean()).fillna(0)
+            pca_df[raw_cols] = pca_df[raw_cols].replace([np.inf, -np.inf], np.nan)
+            col_means_pca = pca_df[raw_cols].mean().fillna(0.0)
+            pca_df[raw_cols] = pca_df[raw_cols].fillna(col_means_pca).fillna(0.0)
             scaler = StandardScaler()
             scaled_features = scaler.fit_transform(pca_df[raw_cols])
             pca = PCA(n_components=2)
@@ -480,7 +511,8 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
             
             for c_name in classes:
                 c_pca = pca_df[pca_df['TreatmentClass'] == c_name]
-                c_pca_clean = c_pca[['PC1', 'PC2', 'minute', 'source_file']].replace({np.nan: None})
+                c_pca_clean = c_pca[['PC1', 'PC2', 'minute', 'source_file']].replace([np.inf, -np.inf], np.nan)
+                c_pca_clean = c_pca_clean.where(pd.notnull(c_pca_clean), None)
                 pca_data[c_name] = c_pca_clean.to_dict(orient='records')
         except Exception as e_pca:
             gui_log_callback(f"Aviso no cálculo do PCA: {e_pca}")
@@ -526,12 +558,14 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
 
         try:
             rf_df = master_df.copy()
-            rf_df[raw_cols] = rf_df[raw_cols].fillna(rf_df[raw_cols].mean()).fillna(0)
+            rf_df[raw_cols] = rf_df[raw_cols].replace([np.inf, -np.inf], np.nan)
+            col_means_rf = rf_df[raw_cols].mean().fillna(0.0)
+            rf_df[raw_cols] = rf_df[raw_cols].fillna(col_means_rf).fillna(0.0)
             X_rf = rf_df[raw_cols]
             y_rf = rf_df['TreatmentClass']
             
             if len(y_rf.unique()) >= 2:
-                rf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42)
+                rf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
                 rf.fit(X_rf, y_rf)
                 importances = rf.feature_importances_
                 
@@ -559,7 +593,7 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                             X_rf, y_rf, test_size=0.3, random_state=42
                         )
                     
-                    rf_eval = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42)
+                    rf_eval = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
                     rf_eval.fit(X_train, y_train)
                     y_pred = rf_eval.predict(X_test)
                     
@@ -576,7 +610,7 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                     gui_log_callback(f"Aviso no cálculo da matriz de confusão: {e_cm}")
                     try:
                         from sklearn.metrics import confusion_matrix, accuracy_score
-                        rf_eval = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42)
+                        rf_eval = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
                         rf_eval.fit(X_rf, y_rf)
                         y_pred = rf_eval.predict(X_rf)
                         cm_classes = sorted(list(y_rf.unique()))
@@ -629,12 +663,12 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                                         X_tr, X_te, y_tr, y_te = train_test_split(
                                             X_pair, y_pair, test_size=0.3, random_state=42
                                         )
-                                    rf_pair = RandomForestClassifier(n_estimators=50, max_depth=10, random_state=42)
+                                    rf_pair = RandomForestClassifier(n_estimators=50, max_depth=10, random_state=42, n_jobs=-1)
                                     rf_pair.fit(X_tr, y_tr)
                                     y_pred_pair = rf_pair.predict(X_te)
                                     pair_acc = float(accuracy_score(y_te, y_pred_pair))
                                 except Exception:
-                                    rf_pair = RandomForestClassifier(n_estimators=50, max_depth=10, random_state=42)
+                                    rf_pair = RandomForestClassifier(n_estimators=50, max_depth=10, random_state=42, n_jobs=-1)
                                     rf_pair.fit(X_pair, y_pair)
                                     y_pred_pair = rf_pair.predict(X_pair)
                                     pair_acc = float(accuracy_score(y_pair, y_pred_pair))
@@ -689,6 +723,7 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
             for c_name, c_df in all_data.items():
                 if col in c_df.columns:
                     col_vals = c_df[col].dropna().values
+                    col_vals = col_vals[np.isfinite(col_vals)]
                     if len(col_vals) > 0:
                         boxplot_data[col][c_name] = {
                             "min": float(np.min(col_vals)),
@@ -698,9 +733,9 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                             "max": float(np.max(col_vals))
                         }
                     else:
-                        boxplot_data[col][c_name] = {"min": 0, "q1": 0, "median": 0, "q3": 0, "max": 0}
+                        boxplot_data[col][c_name] = {"min": 0.0, "q1": 0.0, "median": 0.0, "q3": 0.0, "max": 0.0}
                 else:
-                    boxplot_data[col][c_name] = {"min": 0, "q1": 0, "median": 0, "q3": 0, "max": 0}
+                    boxplot_data[col][c_name] = {"min": 0.0, "q1": 0.0, "median": 0.0, "q3": 0.0, "max": 0.0}
 
         # Consolidar JSON
         features_json_data = {
@@ -714,10 +749,11 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
             "pairwise_accuracy": pairwise_acc_data
         }
 
-        # Salvar features_data.json
+        # Salvar features_data.json (sanitizado contra Infs/NaNs para total conformidade RFC 8259)
+        features_json_data = _clean_for_json(features_json_data)
         json_out_path = results_path / "features_data.json"
         with open(json_out_path, "w", encoding='utf-8') as jf:
-            json.dump(features_json_data, jf, indent=2)
+            json.dump(features_json_data, jf, indent=2, allow_nan=False)
         gui_log_callback(f"Arquivo features_data.json salvo em: {json_out_path}")
 
         # Injeta os dados diretamente para funcionamento 100% offline
@@ -751,12 +787,19 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
                         min_reps_across_classes = n_reps
             min_reps = max(2, min(3, min_reps_across_classes))
             
-            cluster_test_obj = TimeSeriesClusterTest(n_permutations=1000, alpha_local=0.05, min_replicates=min_reps)
+            cluster_test_obj = TimeSeriesClusterTest(
+                n_permutations=1000, alpha_local=0.05, min_replicates=min_reps, use_cuda=use_cuda
+            )
             
             classes = sorted(all_data.keys())
+            total_cpt_cols = max(1, len(all_cols))
             
             # Executa o teste de permutação para todas as colunas
-            for col in all_cols:
+            for col_idx, col in enumerate(all_cols):
+                if stop_event and stop_event.is_set():
+                    break
+                if progress_callback:
+                    progress_callback(40.0 + (col_idx / total_cpt_cols) * 55.0)
                 groups_list = []
                 valid_classes = []
                 
@@ -847,10 +890,13 @@ def generate_html_report(base_path, experiment_description, gui_log_callback):
         "cluster_analysis": cluster_results_data
     }
 
+    # Sanitizar dicionário final para conformidade RFC 8259 estrita
+    report_data = _clean_for_json(report_data)
+
     report_json_path = results_path / "report_data.json"
     with open(report_json_path, "w", encoding='utf-8') as f:
         import json
-        json.dump(report_data, f, indent=2)
+        json.dump(report_data, f, indent=2, allow_nan=False)
 
     gui_log_callback(f"Dados do relatório salvos em: {report_json_path}")
     return report_json_path

@@ -8,6 +8,9 @@ matplotlib
 seaborn
 antropy
 nolds
+numba
 scikit-learn
 tabulate
 statsmodels
+# Aceleracao GPU CUDA opcional (instalar conforme versao do driver CUDA):
+# cupy-cuda13x nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-cublas nvidia-curand

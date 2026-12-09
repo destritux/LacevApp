@@ -7,7 +7,7 @@ from pathlib import Path
 import logging
 import pandas as pd
 import numpy as np
-from scipy.signal import iirnotch, butter, filtfilt, welch, coherence, decimate, periodogram
+from scipy.signal import iirnotch, butter, filtfilt, sosfiltfilt, welch, coherence, decimate, periodogram
 from scipy.fft import rfft
 from scipy.optimize import curve_fit
 from scipy import stats as scipy_stats
@@ -59,8 +59,11 @@ def apply_filters(signal, fs, notch_freq, lowcut=0.005, highcut=32, order=4):
             logger.warning("Frequencia de corte incompativel com Nyquist. Pulando Butterworth.")
             return signal_notched
 
-        b, a = butter(order, [low, high], btype='band')
-        signal_filtered = filtfilt(b, a, signal_notched)
+        sos = butter(order, [low, high], btype='band', output='sos')
+        signal_filtered = sosfiltfilt(sos, signal_notched)
+        if not np.all(np.isfinite(signal_filtered)) or np.nanmax(np.abs(signal_filtered)) > 1e9:
+            logger.warning("Instabilidade numerica detectada no Butterworth; retornando sinal apenas com Notch.")
+            return signal_notched
         return signal_filtered
     except Exception as e:
         logger.error(f"Erro ao aplicar filtros: {e}")

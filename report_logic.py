@@ -306,6 +306,36 @@ def _evaluate_grouped_rf(X_df, y_series, groups_series, n_estimators=100):
     }
 
 
+_MAX_SAFE_ABS = 1e12
+
+
+def _sanitize_feature_matrix(df, cols, max_abs=_MAX_SAFE_ABS):
+    """
+    Limpa valores nao-finitos e overflow extremo (|x| > max_abs, ex.: artefatos de filtros antigos)
+    para garantir estabilidade numerica em StandardScaler/PCA (float64) e RandomForest (float32).
+    Retorna (X_clean_df, valid_cols).
+    """
+    present = [c for c in cols if c in df.columns]
+    if not present:
+        return pd.DataFrame(index=df.index), []
+    sub = df[present].apply(pd.to_numeric, errors='coerce').astype(np.float64)
+    arr = sub.to_numpy(copy=True)
+    bad = (~np.isfinite(arr)) | (np.abs(arr) > max_abs)
+    arr[bad] = np.nan
+    sub = pd.DataFrame(arr, index=df.index, columns=present)
+
+    valid_cols = [c for c in present if sub[c].notna().sum() >= 2]
+    if not valid_cols:
+        valid_cols = [c for c in present if sub[c].notna().sum() >= 1]
+    if not valid_cols:
+        return pd.DataFrame(index=df.index), []
+
+    sub = sub[valid_cols]
+    med = sub.median().fillna(0.0)
+    sub = sub.fillna(med).fillna(0.0).clip(-max_abs, max_abs)
+    return sub, valid_cols
+
+
 def _compute_subset_ml_and_multivariate(sub_df, sub_classes, raw_cols, gui_log_callback):
     """Computes Correlation, 2D PCA, RF Importance, Plant-Grouped Confusion/ROC-AUC, Decision Tree, and Pairwise Accuracy for a class subset."""
     from sklearn.decomposition import PCA
@@ -313,27 +343,36 @@ def _compute_subset_ml_and_multivariate(sub_df, sub_classes, raw_cols, gui_log_c
     from sklearn.preprocessing import StandardScaler
     from sklearn.tree import DecisionTreeClassifier
 
+    X_clean, valid_cols = _sanitize_feature_matrix(sub_df, raw_cols)
+
     # 1. Correlation
-    corr_df = sub_df[raw_cols].replace([np.inf, -np.inf], np.nan).dropna(how='all').fillna(0)
-    if not corr_df.empty:
-        corr_matrix = corr_df.corr(method='pearson').fillna(0)
-        correlation_data = {"metrics": raw_cols, "values": corr_matrix.values.tolist()}
+    if not X_clean.empty and len(valid_cols) >= 2:
+        corr_matrix = X_clean.corr(method='pearson').fillna(0.0)
+        correlation_data = {"metrics": valid_cols, "values": corr_matrix.values.tolist()}
     else:
-        correlation_data = {"metrics": raw_cols, "values": [[0] * len(raw_cols)] * len(raw_cols)}
+        correlation_data = {"metrics": valid_cols, "values": [[0.0] * len(valid_cols)] * len(valid_cols)}
 
     # 2. PCA (2 components)
     pca_data = {}
     try:
-        pca_df = sub_df.copy()
-        pca_df[raw_cols] = pca_df[raw_cols].replace([np.inf, -np.inf], np.nan)
-        col_means = pca_df[raw_cols].mean().fillna(0.0)
-        pca_df[raw_cols] = pca_df[raw_cols].fillna(col_means).fillna(0.0)
-        scaled = StandardScaler().fit_transform(pca_df[raw_cols])
+        if X_clean.empty or len(valid_cols) < 2 or len(X_clean) < 3:
+            raise ValueError("Dados insuficientes apos sanitizacao para PCA 2D")
+        scaled = StandardScaler().fit_transform(X_clean)
+        scaled = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0)
         coords = PCA(n_components=2).fit_transform(scaled)
-        pca_df['PC1'] = coords[:, 0]
-        pca_df['PC2'] = coords[:, 1]
+        pca_df = pd.DataFrame({
+            'TreatmentClass': sub_df['TreatmentClass'].values,
+            'PC1': coords[:, 0],
+            'PC2': coords[:, 1],
+            'minute': sub_df['minute'].values if 'minute' in sub_df.columns else np.arange(len(sub_df)),
+            'source_file': sub_df['source_file'].values if 'source_file' in sub_df.columns else 'unknown',
+        })
+        max_pts_per_class = 1500
         for c_name in sub_classes:
             c_pca = pca_df[pca_df['TreatmentClass'] == c_name][['PC1', 'PC2', 'minute', 'source_file']]
+            if len(c_pca) > max_pts_per_class:
+                idx_sample = np.linspace(0, len(c_pca) - 1, max_pts_per_class, dtype=int)
+                c_pca = c_pca.iloc[idx_sample]
             c_pca = c_pca.replace([np.inf, -np.inf], np.nan)
             c_pca = c_pca.where(pd.notnull(c_pca), None)
             pca_data[c_name] = c_pca.to_dict(orient='records')
@@ -350,18 +389,16 @@ def _compute_subset_ml_and_multivariate(sub_df, sub_classes, raw_cols, gui_log_c
     highlight_html = ""
 
     try:
-        rf_df = sub_df.copy()
-        rf_df[raw_cols] = rf_df[raw_cols].replace([np.inf, -np.inf], np.nan)
-        col_means_rf = rf_df[raw_cols].mean().fillna(0.0)
-        rf_df[raw_cols] = rf_df[raw_cols].fillna(col_means_rf).fillna(0.0)
-        X_rf = rf_df[raw_cols]
-        y_rf = rf_df['TreatmentClass']
-        g_rf = rf_df['source_file'] if 'source_file' in rf_df.columns else None
+        if X_clean.empty or len(valid_cols) < 1:
+            raise ValueError("Nenhuma feature numerica valida para Machine Learning")
+        X_rf = X_clean.astype(np.float32)
+        y_rf = sub_df['TreatmentClass']
+        g_rf = sub_df['source_file'] if 'source_file' in sub_df.columns else None
 
         if len(y_rf.unique()) >= 2:
             rf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=1)
             rf.fit(X_rf, y_rf)
-            for col, imp in zip(raw_cols, rf.feature_importances_):
+            for col, imp in zip(valid_cols, rf.feature_importances_):
                 importance_data.append({"feature": col, "importance": float(imp)})
             importance_data.sort(key=lambda x: x['importance'], reverse=True)
 
@@ -507,7 +544,14 @@ def generate_html_report(base_path, experiment_description, gui_log_callback, us
                      or c.lower() in ["classe", "nameclass", "date"]]
         df = df.drop(columns=drop_cols, errors="ignore")
         num_cols_df = df.select_dtypes(include=[np.number]).columns
-        df[num_cols_df] = df[num_cols_df].replace([np.inf, -np.inf], np.nan)
+        for _nc in num_cols_df:
+            if _nc == 'minute':
+                continue
+            _arr = pd.to_numeric(df[_nc], errors='coerce').to_numpy(dtype=np.float64, copy=True)
+            _bad = (~np.isfinite(_arr)) | (np.abs(_arr) > _MAX_SAFE_ABS)
+            if np.any(_bad):
+                _arr[_bad] = np.nan
+            df[_nc] = _arr
         all_data[class_name] = df
 
         df_reg = df.copy()

@@ -1,3 +1,32 @@
+import multiprocessing
+import os
+import sys
+
+# --- Interceptacao imediata de subprocessos internos em builds PyInstaller ---
+# Evita que chamadas como [sys.executable, "-c", ...] (multiprocessing.resource_tracker / loky)
+# ou [sys.executable, "-m", ...] (cuda.pathfinder) abram janelas duplicadas do LacevApp.
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if getattr(sys, "frozen", False):
+        _idx = 1
+        while (
+            _idx < len(sys.argv)
+            and sys.argv[_idx].startswith("-")
+            and sys.argv[_idx] not in ("-c", "-m", "--", "--check-backend")
+        ):
+            _idx += 1
+        if _idx + 1 < len(sys.argv) and sys.argv[_idx] == "-c":
+            _code = sys.argv[_idx + 1]
+            sys.argv = ["-c"] + sys.argv[_idx + 2:]
+            exec(compile(_code, "<frozen-c>", "exec"), {"__name__": "__main__"})
+            sys.exit(0)
+        elif _idx + 1 < len(sys.argv) and sys.argv[_idx] == "-m":
+            import runpy as _runpy
+            _mod = sys.argv[_idx + 1]
+            sys.argv = [_mod] + sys.argv[_idx + 2:]
+            _runpy.run_module(_mod, run_name="__main__")
+            sys.exit(0)
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from ttkthemes import ThemedTk
@@ -6,8 +35,6 @@ try:
     import PIL._tkinter_finder
 except ImportError:
     pass
-import os
-import sys
 import time
 import threading
 import queue
@@ -1079,8 +1106,7 @@ class LacevApp(ThemedTk):
             self._log("https://lacev-lab.com/LACEVApp-stat/")
             self._update_status(f"Relatorio concluido em {elapsed:.2f}s.")
             try:
-                import webbrowser
-                webbrowser.open("https://lacev-lab.com/LACEVApp-stat/")
+                _open_url_safely("https://lacev-lab.com/LACEVApp-stat/")
             except Exception as e:
                 self._log(f"Aviso: Nao foi possivel abrir o site automaticamente: {e}")
         except Exception as e:
@@ -1096,13 +1122,34 @@ class LacevApp(ThemedTk):
                 self._update_progress(0)
 
 
+def _open_url_safely(url: str) -> None:
+    """Abre URL no navegador do sistema sem herdar LD_LIBRARY_PATH interno do PyInstaller."""
+    if sys.platform.startswith("linux") and hasattr(sys, "_MEIPASS"):
+        import subprocess
+        env = os.environ.copy()
+        orig_ld = env.get("LD_LIBRARY_PATH_ORIG")
+        if orig_ld is not None:
+            env["LD_LIBRARY_PATH"] = orig_ld
+        else:
+            meipass = str(sys._MEIPASS)
+            parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p and not p.startswith(meipass)]
+            if parts:
+                env["LD_LIBRARY_PATH"] = ":".join(parts)
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+        subprocess.Popen(
+            ["xdg-open", url],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return
+    import webbrowser
+    webbrowser.open(url)
+
+
 if __name__ == "__main__":
-    # Suporte ao modo subprocesso interno do cuda-pathfinder em builds PyInstaller
-    if len(sys.argv) >= 4 and sys.argv[1] == "-m" and sys.argv[2] == "cuda.pathfinder._dynamic_libs.dynamic_lib_subprocess":
-        import runpy as _runpy
-        sys.argv = [sys.argv[2]] + sys.argv[3:]
-        _runpy.run_module("cuda.pathfinder._dynamic_libs.dynamic_lib_subprocess", run_name="__main__")
-        sys.exit(0)
     if "--check-backend" in sys.argv:
         import json as _json
         print(_json.dumps(cuda_backend.get_backend_info(), indent=2))

@@ -279,7 +279,7 @@ def _evaluate_grouped_rf(X_df, y_series, groups_series, n_estimators=100):
             cv_strategy = "in_sample_fallback"
             X_train, X_test, y_train, y_test = X_df, X_df, y_series, y_series
 
-    rf_eval = RandomForestClassifier(n_estimators=n_estimators, max_depth=10, random_state=42, n_jobs=-1)
+    rf_eval = RandomForestClassifier(n_estimators=n_estimators, max_depth=10, random_state=42, n_jobs=1)
     rf_eval.fit(X_train, y_train)
     y_pred = rf_eval.predict(X_test)
     cm = confusion_matrix(y_test, y_pred, labels=cm_classes)
@@ -359,7 +359,7 @@ def _compute_subset_ml_and_multivariate(sub_df, sub_classes, raw_cols, gui_log_c
         g_rf = rf_df['source_file'] if 'source_file' in rf_df.columns else None
 
         if len(y_rf.unique()) >= 2:
-            rf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
+            rf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=1)
             rf.fit(X_rf, y_rf)
             for col, imp in zip(raw_cols, rf.feature_importances_):
                 importance_data.append({"feature": col, "importance": float(imp)})

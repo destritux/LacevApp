@@ -147,10 +147,13 @@ class LacevApp(ThemedTk):
 
         self.theme_dark_var = tk.BooleanVar(value=True)
         self.theme_light_var = tk.BooleanVar(value=True)
+        self.pub_export_var = tk.BooleanVar(value=False)
+        self.auto_fs_var = tk.BooleanVar(value=True)
 
         self.feature_groups = [
             'ApEn', 'DFA', 'Lyapunov', 'Raw_Stats',
-            'FFT_Stats', 'PSD_Stats', 'Bandpower', 'Z_Scores'
+            'FFT_Stats', 'PSD_Stats', 'Bandpower', 'Delta_dB',
+            'Aperiodic', 'Attractor_MSE', 'Z_Scores'
         ]
         self.feature_vars = {group: tk.BooleanVar(value=True) for group in self.feature_groups}
 
@@ -537,11 +540,18 @@ class LacevApp(ThemedTk):
             values=["Single-Channel", "Multi-Channel"], state="readonly", width=15, style="Modern.TCombobox"
         ).grid(row=3, column=1, sticky="ew", pady=4, padx=(0, 12))
 
+        ttk.Checkbutton(
+            settings_body,
+            text="Auto-detectar fs (timestamps / metadata)",
+            variable=self.auto_fs_var,
+            style="Card.TCheckbutton",
+        ).grid(row=3, column=2, columnspan=2, sticky="w", pady=4)
+
         ttk.Label(
             settings_body,
-            text="Bandas: P0 (6e-5-1.2e-3), P1 (1.2e-3-8e-3), P2 (8e-3-0.04), P3 (0.04-0.15), P4 (0.15-0.8), P5 (0.8-3.5 Hz)",
+            text="Protocolo LACEV v1.0: P0-P5, Delta-dB, Aperiodico (1/f + joelho), MSE e Contracao Atratora",
             style="CardMuted.TLabel",
-            wraplength=440,
+            wraplength=460,
         ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
         # 3. Plotting Card
@@ -552,9 +562,10 @@ class LacevApp(ThemedTk):
         # Sub-bloco Temas
         theme_box = ttk.Frame(plotting_body, padding=(10, 6), style="SubCard.TFrame")
         theme_box.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(theme_box, text="Temas dos Graficos:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Checkbutton(theme_box, text="Escuro", variable=self.theme_dark_var, style="SubCard.TCheckbutton").pack(side=tk.LEFT, padx=6)
-        ttk.Checkbutton(theme_box, text="Claro", variable=self.theme_light_var, style="SubCard.TCheckbutton").pack(side=tk.LEFT, padx=6)
+        ttk.Label(theme_box, text="Temas:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Checkbutton(theme_box, text="Escuro", variable=self.theme_dark_var, style="SubCard.TCheckbutton").pack(side=tk.LEFT, padx=5)
+        ttk.Checkbutton(theme_box, text="Claro", variable=self.theme_light_var, style="SubCard.TCheckbutton").pack(side=tk.LEFT, padx=5)
+        ttk.Checkbutton(theme_box, text="Publicacao (400 DPI + SVG)", variable=self.pub_export_var, style="SubCard.TCheckbutton").pack(side=tk.RIGHT, padx=4)
 
         # Sub-bloco Caracteristicas
         feat_box = ttk.Frame(plotting_body, padding=(10, 8), style="SubCard.TFrame")
@@ -892,15 +903,16 @@ class LacevApp(ThemedTk):
         notch = 60 if "60Hz" in self.powerline_loc.get() else 50
         topology = self.topology_var.get()
         use_cuda = bool(self.use_cuda_var.get())
+        auto_fs = bool(self.auto_fs_var.get())
 
         proc_thread = threading.Thread(
             target=self._processing_worker,
-            args=(self.base_path.get(), total_time, win_min, baseline_min, notch, topology, use_cuda),
+            args=(self.base_path.get(), total_time, win_min, baseline_min, notch, topology, use_cuda, auto_fs),
             daemon=True,
         )
         proc_thread.start()
 
-    def _processing_worker(self, base_path, total_time, win_min, baseline_min, notch, topology, use_cuda):
+    def _processing_worker(self, base_path, total_time, win_min, baseline_min, notch, topology, use_cuda, auto_fs=True):
         t0 = time.perf_counter()
         try:
             processor = processing_logic.SignalProcessor(
@@ -913,6 +925,7 @@ class LacevApp(ThemedTk):
                 gui_log_callback=self._log,
                 stop_event=self.stop_event,
                 use_cuda=use_cuda,
+                auto_detect_fs=auto_fs,
             )
             processor.run_tdsf_extraction(
                 progress_callback=self._update_progress,
@@ -960,15 +973,17 @@ class LacevApp(ThemedTk):
         self._update_progress(0)
         self._update_status("Iniciando geracao de graficos...")
 
+        pub_mode = bool(self.pub_export_var.get())
         plot_thread = threading.Thread(
             target=self._plotting_worker,
-            args=(self.base_path.get(), selected_features, selected_themes),
+            args=(self.base_path.get(), selected_features, selected_themes, pub_mode),
             daemon=True,
         )
         plot_thread.start()
 
-    def _plotting_worker(self, base_path, selected_features, selected_themes):
+    def _plotting_worker(self, base_path, selected_features, selected_themes, pub_mode=False):
         t0 = time.perf_counter()
+        dpi_val = 400 if pub_mode else 150
         try:
             # Pre-carrega todos os df_*.csv uma unica vez para todo o lote de graficos
             import glob as _glob
@@ -989,7 +1004,8 @@ class LacevApp(ThemedTk):
                 self._update_status(f"Plotando {feature_group} (escala linear)...")
                 plotting_logic.plot_tdsf(
                     base_path, feature_group, themes_to_plot=selected_themes,
-                    log_scale=False, gui_log_callback=self._log, cached_dfs=cached_dfs
+                    log_scale=False, gui_log_callback=self._log, cached_dfs=cached_dfs,
+                    dpi=dpi_val, export_svg=pub_mode,
                 )
                 step += 1
                 self._update_progress((step / max(1, total_steps)) * 100.0)
@@ -1000,7 +1016,8 @@ class LacevApp(ThemedTk):
                     self._update_status(f"Plotando {feature_group} (escala logaritmica)...")
                     plotting_logic.plot_tdsf(
                         base_path, feature_group, themes_to_plot=selected_themes,
-                        log_scale=True, gui_log_callback=self._log, cached_dfs=cached_dfs
+                        log_scale=True, gui_log_callback=self._log, cached_dfs=cached_dfs,
+                        dpi=dpi_val, export_svg=pub_mode,
                     )
                     step += 1
                     self._update_progress((step / max(1, total_steps)) * 100.0)
@@ -1059,11 +1076,11 @@ class LacevApp(ThemedTk):
             elapsed = time.perf_counter() - t0
             self._log(f"\nDados do relatorio gerados com sucesso em {elapsed:.2f}s! Guardados em: {json_path}")
             self._log("\nPara visualizar o relatorio, faca o upload desse ficheiro JSON no site:")
-            self._log("https://destritux.github.io/LACEVApp-stat/")
+            self._log("https://lacev-lab.com/LACEVApp-stat/")
             self._update_status(f"Relatorio concluido em {elapsed:.2f}s.")
             try:
                 import webbrowser
-                webbrowser.open("https://destritux.github.io/LACEVApp-stat/")
+                webbrowser.open("https://lacev-lab.com/LACEVApp-stat/")
             except Exception as e:
                 self._log(f"Aviso: Nao foi possivel abrir o site automaticamente: {e}")
         except Exception as e:

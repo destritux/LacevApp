@@ -46,13 +46,33 @@ feature_map = {
         'Bandpower_P4', 'Bandpower_P4_Z',
         'Bandpower_P5', 'Bandpower_P5_Z',
     ],
+    'Delta_dB': [
+        'Bandpower_P0_dB', 'Bandpower_P1_dB', 'Bandpower_P2_dB',
+        'Bandpower_P3_dB', 'Bandpower_P4_dB', 'Bandpower_P5_dB',
+    ],
+    'Aperiodic': [
+        'ap_offset', 'ap_offset_Z',
+        'ap_beta_fixed', 'ap_beta_fixed_Z',
+        'ap_beta_knee', 'ap_beta_knee_Z',
+        'ap_knee_hz', 'ap_knee_hz_Z',
+        'ap_tau_s', 'ap_tau_s_Z',
+    ],
+    'Attractor_MSE': [
+        'MSE_mean', 'MSE_mean_Z',
+        'MSE_slope', 'MSE_slope_Z',
+        'Attractor_Radius', 'Attractor_Radius_Z',
+        'Attractor_Volume_log', 'Attractor_Volume_log_Z',
+    ],
     'Z_Scores': [
         'Raw_mean_Z', 'Raw_min_Z', 'Raw_max_Z', 'Raw_var_Z',
-        'ApEn_Z', 'SampleEntropy_Z', 'DFA_Z', 'Lyap_r_Z', 'Lyap_e_Z',
+        'ApEn_Z', 'SampleEntropy_Z', 'MSE_mean_Z', 'MSE_slope_Z',
+        'Attractor_Radius_Z', 'Attractor_Volume_log_Z',
+        'DFA_Z', 'Lyap_r_Z', 'Lyap_e_Z',
         'FFT_mean_Z', 'FFT_min_Z', 'FFT_max_Z', 'FFT_var_Z',
         'PSD_mean_Z', 'PSD_min_Z', 'PSD_max_Z', 'PSD_var_Z',
         'Bandpower_P0_Z', 'Bandpower_P1_Z', 'Bandpower_P2_Z',
         'Bandpower_P3_Z', 'Bandpower_P4_Z', 'Bandpower_P5_Z',
+        'ap_offset_Z', 'ap_beta_fixed_Z', 'ap_knee_hz_Z', 'ap_tau_s_Z',
     ],
     # Mantido para compatibilidade retroativa com CSVs antigos ou chamadas externas
     'ISO': ['Bandpower_P0', 'Bandpower_P0_Z', 'Bandpower_P1', 'Bandpower_P1_Z', 'Bandpower_P2', 'Bandpower_P2_Z', 'Bandpower_ISO', 'Bandpower_ISO_Z'],
@@ -143,7 +163,7 @@ def _load_class_dataframes(class_files, gui_log_callback=print):
     return loaded
 
 
-def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_scale=False, gui_log_callback=print, cached_dfs=None):
+def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_scale=False, gui_log_callback=print, cached_dfs=None, dpi=150, export_svg=False):
     features_path = Path(base_path) / "features"
     graphics_path = Path(base_path) / "graphics"
     graphics_path.mkdir(exist_ok=True)
@@ -249,6 +269,9 @@ def plot_tdsf(base_path, feature_group, themes_to_plot=['Escuro', 'Claro'], log_
         plt.tight_layout()
         log_suffix = "_log" if log_scale else ""
         output_filename = graphics_path / f"TDAF_{feature_group}{log_suffix}{style_suffix}.png"
-        plt.savefig(output_filename, dpi=150)
+        plt.savefig(output_filename, dpi=int(dpi))
+        if export_svg:
+            svg_filename = graphics_path / f"TDAF_{feature_group}{log_suffix}{style_suffix}.svg"
+            plt.savefig(svg_filename, format="svg")
         plt.close(fig)
-        gui_log_callback(f"Grafico guardado em: {output_filename}")
+        gui_log_callback(f"Grafico guardado em: {output_filename}" + (f" (+ SVG, {dpi} DPI)" if export_svg else ""))

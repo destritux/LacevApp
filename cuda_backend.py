@@ -631,6 +631,102 @@ def _numba_lyap_e_qr_loop(
 
 
 @njit(nogil=True, cache=True)
+def _numba_mse_scales(x: np.ndarray, m: int, scales: np.ndarray) -> np.ndarray:
+    """
+    Computes Multiscale Sample Entropy (MSE) across coarse-grained scales tau
+    using the global signal tolerance r = 0.2 * std(x) (Costa et al. formulation).
+    """
+    n = x.shape[0]
+    n_sc = scales.shape[0]
+    out = np.full(n_sc, np.nan, dtype=np.float64)
+    if n < 32:
+        return out
+
+    mean_x = 0.0
+    for i in range(n):
+        mean_x += x[i]
+    mean_x /= n
+    var_x = 0.0
+    for i in range(n):
+        d = x[i] - mean_x
+        var_x += d * d
+    std_x = np.sqrt(var_x / n)
+    r = 0.2 * std_x
+    if r <= 0.0:
+        return out
+
+    for s_idx in range(n_sc):
+        tau = scales[s_idx]
+        if tau <= 1:
+            _, se = _numba_apen_sampen(x, m, r)
+            out[s_idx] = se
+        else:
+            cg_len = n // tau
+            if cg_len < max(20, m + 5):
+                continue
+            cg = np.empty(cg_len, dtype=np.float64)
+            for j in range(cg_len):
+                acc = 0.0
+                base = j * tau
+                for k in range(tau):
+                    acc += x[base + k]
+                cg[j] = acc / tau
+            _, se = _numba_apen_sampen(cg, m, r)
+            out[s_idx] = se
+    return out
+
+
+def fast_multiscale_entropy(window: np.ndarray, order: int = 2) -> tuple[float, float]:
+    """
+    Computes Multiscale Sample Entropy summary across coarse-grained scales tau=[1,2,4,8]:
+      - MSE_mean: mean SampEn across valid scales (global multiscale complexity)
+      - MSE_slope: linear slope of SampEn vs log2(tau) (distinguishes 1/f structure from white noise)
+    """
+    x = np.ascontiguousarray(window, dtype=np.float64)
+    scales = np.array([1, 2, 4, 8], dtype=np.int64)
+    vals = _numba_mse_scales(x, max(2, min(int(order), 3)), scales)
+    valid = np.isfinite(vals)
+    if np.sum(valid) == 0:
+        return np.nan, np.nan
+    mse_mean = float(np.mean(vals[valid]))
+    if np.sum(valid) >= 2:
+        lx = np.log2(scales[valid].astype(np.float64))
+        ly = vals[valid]
+        slope = float(np.polyfit(lx, ly, 1)[0])
+    else:
+        slope = np.nan
+    return mse_mean, slope
+
+
+def fast_attractor_metrics(window: np.ndarray, emb_dim: int, lag: int) -> tuple[float, float]:
+    """
+    Computes phase-space attractor contraction metrics in reconstructed (m, tau) space:
+      - Attractor_Radius: RMS Euclidean distance of orbit states from the centroid
+      - Attractor_Volume_log: 0.5 * log10(det(Cov(orbit)) + 1e-18), log generalized phase-space volume
+    Lower values indicate attractor contraction (constrained/entrained bioelectric state).
+    """
+    x = np.asarray(window, dtype=np.float64)
+    m = max(2, min(int(emb_dim), 5))
+    tau = max(1, int(lag))
+    n_orb = x.size - (m - 1) * tau
+    if n_orb < m + 4:
+        return np.nan, np.nan
+
+    idx = np.arange(n_orb)[:, None] + np.arange(m)[None, :] * tau
+    orbit = x[idx]
+    centered = orbit - np.mean(orbit, axis=0, keepdims=True)
+    radius = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
+
+    cov = np.cov(centered, rowvar=False)
+    sign, logdet = np.linalg.slogdet(cov + np.eye(m) * 1e-18)
+    if sign > 0 and np.isfinite(logdet):
+        vol_log = float(0.5 * (logdet / np.log(10.0)))
+    else:
+        vol_log = np.nan
+    return (radius if np.isfinite(radius) else np.nan), vol_log
+
+
+@njit(nogil=True, cache=True)
 def _numba_lyap_e_knn_cpu(
     x: np.ndarray,
     n_orbit: int,

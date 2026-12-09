@@ -59,7 +59,7 @@ Substitui bandas legadas herdadas de EEG humano pelas seis bandas fisiologicas d
 * **Modelagem Linear (OLS)** pareada via `statsmodels` sobre os Z-Scores.
 * **Cluster Permutation Test (CPT)** temporal acelerado em lote (1.000 permutacoes).
 * **Analises Multivariadas**: PCA, correlacao de Pearson, Random Forest (importancia e acuracia pareada), matriz de confusao e arvore de decisao.
-* Exportacao para `results/report_data.json`, compativel com o visualizador web [LACEVApp-stat](https://destritux.github.io/LACEVApp-stat/).
+* Exportacao para `results/report_data.json`, compativel com o visualizador web [LACEVApp-stat](https://lacev-lab.com/LACEVApp-stat/).
 
 ---
 

@@ -1,5 +1,6 @@
 import os
 import glob
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -8,6 +9,8 @@ import pandas as pd
 import numpy as np
 from scipy.signal import iirnotch, butter, filtfilt, welch, coherence, decimate, periodogram
 from scipy.fft import rfft
+from scipy.optimize import curve_fit
+from scipy import stats as scipy_stats
 import antropy as ant
 import nolds
 
@@ -33,6 +36,7 @@ PLANT_BANDS = {
     'P5': (0.800,  3.500),   # HighFreq (0.29 - 1.25 s, upper biological margin < 4.9 Hz alias)
 }
 PLANT_BAND_NAMES = tuple(PLANT_BANDS.keys())
+APERIODIC_COLS = ('ap_offset', 'ap_beta_fixed', 'ap_beta_knee', 'ap_knee_hz', 'ap_tau_s')
 
 
 # --- Funcoes de Processamento de Sinal ---
@@ -47,9 +51,7 @@ def apply_filters(signal, fs, notch_freq, lowcut=0.005, highcut=32, order=4):
         else:
             signal_notched = np.asarray(signal, dtype=np.float64)
 
-        # Filtro Butterworth Dinamico
         safe_highcut = min(highcut, nyquist - 0.1)
-
         low = lowcut / nyquist
         high = safe_highcut / nyquist
 
@@ -109,7 +111,7 @@ def _decimate_anti_aliased(x, fs, target_fs):
 
 
 def _slice_centered_windows(arr, fs_arr, centers_s, seg_len):
-    """Extrai segmentos centrados de tamanho fixo seg_len para cada janela (O(1) por janela)."""
+    """Extrai segmentos centrados de tamanho fixo seg_len para cada janela."""
     n_total = len(arr)
     seg_len = max(8, min(int(seg_len), n_total))
     num_w = len(centers_s)
@@ -140,16 +142,77 @@ def _integrate_band_2d(freqs, psd_2d, f_low, f_high):
     return np.zeros(psd_2d.shape[0], dtype=np.float64)
 
 
+def _interp_log_psd_1d(freqs, psd, target_freqs):
+    valid = (freqs > 0) & (psd > 0) & np.isfinite(psd)
+    if int(np.sum(valid)) < 4:
+        return np.full(target_freqs.shape, np.nan, dtype=np.float64)
+    out = np.interp(
+        np.log10(target_freqs),
+        np.log10(freqs[valid]),
+        np.log10(psd[valid]),
+        left=np.nan,
+        right=np.nan,
+    )
+    return 10.0 ** out
+
+
+def fit_aperiodic_knee_1d(freqs, psd):
+    """
+    Ajusta modelo aperiodico 1/f^beta fixo e com joelho Lorentziano no espaco log-log
+    (Protocolo Espectral LACEV v1.0):
+      Fixed: L_fixed(f) = offset - beta * log10(f)
+      Knee:  L_knee(f)  = offset - log10(k + f^chi), f_knee = k^(1/chi), tau = 1/(2*pi*f_knee)
+    """
+    valid = (freqs > 0) & (psd > 0) & np.isfinite(psd)
+    if int(np.sum(valid)) < 10:
+        return {c: np.nan for c in APERIODIC_COLS}
+
+    f_v = freqs[valid]
+    lp = np.log10(psd[valid])
+    lf = np.log10(f_v)
+
+    slope, intercept, _, _, _ = scipy_stats.linregress(lf, lp)
+    beta_fixed = float(-slope)
+
+    def _knee_fn(f, off, k, chi):
+        return off - np.log10(np.maximum(k, 1e-12) + np.power(f, chi))
+
+    beta_knee = np.nan
+    knee_hz = np.nan
+    tau_s = np.nan
+    try:
+        popt, _ = curve_fit(
+            _knee_fn, f_v, lp,
+            p0=[float(intercept), 1e-3, max(0.3, min(3.0, beta_fixed))],
+            bounds=([-25.0, 1e-12, 0.05], [25.0, 20.0, 4.5]),
+            maxfev=1500,
+        )
+        beta_knee = float(popt[2])
+        knee_hz = float(popt[1] ** (1.0 / popt[2]))
+        tau_s = float(1.0 / (2.0 * np.pi * knee_hz)) if knee_hz > 1e-12 else np.nan
+    except Exception:
+        pass
+
+    return {
+        'ap_offset': float(intercept),
+        'ap_beta_fixed': beta_fixed,
+        'ap_beta_knee': beta_knee,
+        'ap_knee_hz': knee_hz,
+        'ap_tau_s': tau_s,
+    }
+
+
 def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, window_samples, use_cuda=True):
     """
     Calcula as bandas espectrais canonicas do Eletroma Vegetal LACEV v1.0 (P0-P5)
+    e os descritores aperiodicos (1/f^beta + joelho Lorentziano: offset, beta, f_knee, tau)
     para todas as janelas de uma gravacao usando PSD Welch multiescala anti-aliased
     acelerado por CUDA (com fallback CPU vetorizado).
-
-    Preserva frequencias ultra-lentas (ate 6e-5 Hz para P0 e 0.0012 Hz para P1)
-    operando sobre o sinal limpo + filtro Notch (sem o passa-alta de 0.005 Hz).
     """
     result = {f"Bandpower_{b}": np.full(num_windows, np.nan, dtype=np.float64) for b in PLANT_BAND_NAMES}
+    for ac in APERIODIC_COLS:
+        result[ac] = np.full(num_windows, np.nan, dtype=np.float64)
+
     if num_windows <= 0 or len(raw_signal) < 16 or fs <= 0.0:
         return result
 
@@ -184,7 +247,7 @@ def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, windo
         )
         result["Bandpower_P4"] = _integrate_band_2d(f_micro, p_micro, *PLANT_BANDS["P4"])
         result["Bandpower_P5"] = _integrate_band_2d(f_micro, p_micro, *PLANT_BANDS["P5"])
-        del micro_segs, p_micro
+        del micro_segs
 
         # Estagio Meso (P1: 0.0012-0.008 Hz, P2: 0.008-0.040 Hz, P3: 0.040-0.150 Hz)
         meso_ctx_s = min(total_dur_s, max(win_dur_s, 900.0))
@@ -205,7 +268,20 @@ def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, windo
         result["Bandpower_P1"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P1"])
         result["Bandpower_P2"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P2"])
         result["Bandpower_P3"] = _integrate_band_2d(f_meso, p_meso, *PLANT_BANDS["P3"])
-        del meso_segs, p_meso
+        del meso_segs
+
+        # Descritores aperiodicos 1/f^beta + joelho Lorentziano na grade log [0.0012, 3.500 Hz]
+        freqs_bio = np.logspace(np.log10(0.0012), np.log10(3.500), 90)
+        lo_mask = freqs_bio <= 0.12
+        for w_idx in range(num_windows):
+            p_lo = _interp_log_psd_1d(f_meso, p_meso[w_idx], freqs_bio)
+            p_hi = _interp_log_psd_1d(f_micro, p_micro[w_idx], freqs_bio)
+            psd_bio = np.where(lo_mask, p_lo, p_hi)
+            ap = fit_aperiodic_knee_1d(freqs_bio, psd_bio)
+            for ac in APERIODIC_COLS:
+                result[ac][w_idx] = ap[ac]
+
+        del p_micro, p_meso
 
         # Estagio Macro (P0: 6.0e-5 - 0.0012 Hz, 14 min - 4.6 h)
         if len(x_meso) >= 128 and fs_meso > 0.4:
@@ -218,9 +294,7 @@ def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, windo
         macro_segs = _slice_centered_windows(x_mac, fs_mac, centers_s, macro_seg_len)
         nperseg_mac = macro_seg_len
         noverlap_mac = 0
-        nfft_mac = max(nperseg_mac, int(round(fs_mac / 2.0e-5)))
-        # Limita nfft maximo para evitar explosao de memoria em taxas altas sem decimacao
-        nfft_mac = min(nfft_mac, 65536)
+        nfft_mac = min(max(nperseg_mac, int(round(fs_mac / 2.0e-5))), 65536)
         f_mac, p_mac = cuda_backend.batch_welch_psd(
             macro_segs, fs=fs_mac, nperseg=nperseg_mac,
             noverlap=noverlap_mac, nfft=nfft_mac, use_cuda=use_cuda
@@ -229,12 +303,12 @@ def compute_file_plant_bandpowers(raw_signal, fs, notch_freq, num_windows, windo
         del macro_segs, p_mac
 
     except Exception as e:
-        logger.error(f"Erro no calculo multiescala de Bandpower P0-P5: {e}")
+        logger.error(f"Erro no calculo multiescala de Bandpower P0-P5 / Aperiodico: {e}")
     return result
 
 
 def compute_window_plant_bandpowers(window, fs, use_cuda=True):
-    """Calculo standalone de P0-P5 para uma unica janela (compatibilidade direta com calculate_features)."""
+    """Calculo standalone de P0-P5 + aperiodicos para uma unica janela."""
     w = np.asarray(window, dtype=np.float64).ravel()
     out = compute_file_plant_bandpowers(w, fs, notch_freq=1e9, num_windows=1, window_samples=len(w), use_cuda=use_cuda)
     return {k: float(v[0]) for k, v in out.items()}
@@ -278,7 +352,7 @@ def multitaper_psd(x, fs, NW=4, K=None):
 
 
 def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=None):
-    """Calcula um conjunto de features para uma janela de sinal com parametros dinamicos e aceleracao CUDA/Numba."""
+    """Calcula o vetor completo de features (temporais, caos, MSE, atrator, espectrais P0-P5 e 1/f)."""
     features = {}
     win_arr = np.ascontiguousarray(window, dtype=np.float64)
 
@@ -306,7 +380,7 @@ def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=
         logger.error(f"Erro na estimativa de tau/m: {e}")
         tau, m = 1, 3
 
-    # 2. Entropias: ApEn e SampleEntropy (passada unica CUDA / Numba)
+    # 2. Entropias: ApEn, SampleEntropy e Multiscale Sample Entropy (MSE)
     try:
         apen_val, sampen_val = cuda_backend.fast_apen_sampen(win_arr, order=m, use_cuda=use_cuda)
         features['ApEn'] = np.nan if (np.isnan(apen_val) or np.isinf(apen_val)) else float(apen_val)
@@ -323,6 +397,23 @@ def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=
             features['SampleEntropy'] = np.nan if (np.isnan(sampen_val) or np.isinf(sampen_val)) else float(sampen_val)
         except Exception:
             features['SampleEntropy'] = np.nan
+
+    try:
+        mse_mean, mse_slope = cuda_backend.fast_multiscale_entropy(win_arr, order=2)
+        features['MSE_mean'] = mse_mean
+        features['MSE_slope'] = mse_slope
+    except Exception as e:
+        logger.error(f"Erro no calculo de MSE: {e}")
+        features['MSE_mean'] = features['MSE_slope'] = np.nan
+
+    # 2b. Metricas de Contracao Atratora no Espaco de Fase (m, tau)
+    try:
+        att_rad, att_vol = cuda_backend.fast_attractor_metrics(win_arr, emb_dim=m, lag=tau)
+        features['Attractor_Radius'] = att_rad
+        features['Attractor_Volume_log'] = att_vol
+    except Exception as e:
+        logger.error(f"Erro no calculo de Attractor metrics: {e}")
+        features['Attractor_Radius'] = features['Attractor_Volume_log'] = np.nan
 
     # 3. DFA com escalas de ajuste dinamicamente limitadas a [4, N/4]
     try:
@@ -350,7 +441,7 @@ def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=
             logger.error(f"Erro no calculo de Lyapunov: {e2}")
             features['Lyap_r'] = features['Lyap_e'] = np.nan
 
-    # 5. FFT amplitude spectrum + 6. Multitaper PSD + Bandpowers P0-P5
+    # 5. FFT amplitude spectrum + 6. Multitaper PSD + Bandpowers P0-P5 + Aperiodic 1/f
     if precomputed_spectral is not None:
         features['FFT_mean'] = precomputed_spectral['FFT_mean']
         features['FFT_min'] = precomputed_spectral['FFT_min']
@@ -362,6 +453,8 @@ def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=
         features['PSD_var'] = precomputed_spectral['PSD_var']
         for bname in PLANT_BAND_NAMES:
             features[f'Bandpower_{bname}'] = precomputed_spectral[f'Bandpower_{bname}']
+        for ac in APERIODIC_COLS:
+            features[ac] = precomputed_spectral.get(ac, np.nan)
     else:
         try:
             n = len(win_arr)
@@ -389,6 +482,8 @@ def calculate_features(window, fs, gui_log, use_cuda=True, precomputed_spectral=
             features['PSD_mean'] = features['PSD_min'] = features['PSD_max'] = features['PSD_var'] = np.nan
             for bname in PLANT_BAND_NAMES:
                 features[f'Bandpower_{bname}'] = np.nan
+            for ac in APERIODIC_COLS:
+                features[ac] = np.nan
 
     return features
 
@@ -406,6 +501,7 @@ class SignalProcessor:
         gui_log_callback,
         stop_event=None,
         use_cuda=True,
+        auto_detect_fs=True,
     ):
         self.base_path = Path(base_path)
         self.total_time_minutes = total_time_minutes
@@ -416,12 +512,14 @@ class SignalProcessor:
         self.gui_log = gui_log_callback
         self.stop_event = stop_event
         self.use_cuda = bool(use_cuda)
+        self.auto_detect_fs = bool(auto_detect_fs)
         self.paths = {
             "raw": self.base_path / "raw",
             "filtered": self.base_path / "filtered",
             "features": self.base_path / "features",
             "graphics": self.base_path / "graphics"
         }
+        self._file_fs_map: dict[str, float] = {}
 
     def _log(self, message):
         self.gui_log(message)
@@ -443,11 +541,58 @@ class SignalProcessor:
         return True
 
     def _read_signal_file(self, file_path):
-        """Leitura rapida de CSV/TXT com fallback para engine='python' se necessario."""
         try:
             return pd.read_csv(file_path, header=0, engine='c', low_memory=False)
         except Exception:
             return pd.read_csv(file_path, header=0, engine='python')
+
+    def _detect_fs_from_metadata_or_timestamps(self, class_name, file_path, df_raw, total_points):
+        """
+        Determina a taxa de amostragem (Hz) priorizando:
+          1. Arquivo *_metadata.json gerado pelo Lacev-App-Cap (detected_fs_hz)
+          2. Diferenca mediana dos timestamps validos da primeira coluna do CSV
+          3. Fallback manual: total_points / (total_time_minutes * 60)
+        """
+        fallback_fs = total_points / (self.total_time_minutes * 60.0)
+        if not self.auto_detect_fs:
+            return fallback_fs, "manual"
+
+        # 1. Tenta metadata JSON irmao (metadata/<class>/*_metadata.json)
+        meta_dir = self.base_path / "metadata" / class_name
+        if meta_dir.is_dir():
+            stem = Path(file_path).stem
+            for mf in sorted(meta_dir.glob("*_metadata.json")):
+                run_prefix = mf.stem.replace("_metadata", "")
+                if stem.startswith(run_prefix):
+                    try:
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        fs_m = float(mdata.get("detected_fs_hz", 0.0))
+                        if 0.5 <= fs_m <= 10000.0:
+                            return fs_m, f"metadata({mf.name})"
+                    except Exception:
+                        pass
+
+        # 2. Tenta coluna de timestamp do CSV
+        if len(df_raw.columns) >= 2:
+            ts_raw = df_raw.iloc[:, 0].dropna()
+            if len(ts_raw) >= 20:
+                try:
+                    num_ts = pd.to_numeric(ts_raw, errors='coerce').dropna().to_numpy(dtype=np.float64)
+                    if num_ts.size >= 20:
+                        # Se estiver em milissegundos (Unix ms > 1e11), converte para segundos
+                        if float(num_ts[0]) > 1e11:
+                            num_ts = num_ts / 1000.0
+                        diffs = np.diff(num_ts)
+                        pos_diffs = diffs[(diffs > 1e-5) & (diffs < 10.0)]
+                        if pos_diffs.size >= 15:
+                            med_dt = float(np.median(pos_diffs))
+                            fs_est = 1.0 / med_dt
+                            if 0.5 <= fs_est <= 10000.0:
+                                return fs_est, "csv_timestamps"
+                except Exception:
+                    pass
+
+        return fallback_fs, "manual_fallback"
 
     def run_tdsf_extraction(self, progress_callback, status_callback=None):
         try:
@@ -460,12 +605,12 @@ class SignalProcessor:
             if active_cuda:
                 self._log(
                     f"Backend ativo: CUDA ({hw['device_name']}, {hw['vram_mb']} MB VRAM) "
-                    f"+ {n_workers} threads CPU | Bandas espectrais: LACEV v1.0 (P0-P5)"
+                    f"+ {n_workers} threads CPU | Protocolo LACEV v1.0 (P0-P5 + 1/f + Delta-dB + MSE + Atrator)"
                 )
             else:
                 self._log(
                     f"Backend ativo: CPU Multi-Core ({n_workers} threads, Numba JIT) "
-                    f"| Bandas espectrais: LACEV v1.0 (P0-P5)"
+                    f"| Protocolo LACEV v1.0 (P0-P5 + 1/f + Delta-dB + MSE + Atrator)"
                 )
 
             all_files = []
@@ -521,15 +666,17 @@ class SignalProcessor:
                 if total_points == 0:
                     continue
 
-                file_fs = total_points / (self.total_time_minutes * 60.0)
+                file_fs, fs_src = self._detect_fs_from_metadata_or_timestamps(class_name, file_path, df_raw, total_points)
+                self._file_fs_map[f"{class_name}/{filename}"] = file_fs
                 file_window_samples = int(self.window_minutes * 60.0 * file_fs)
+                self._log(f"  - fs={file_fs:.3f} Hz ({fs_src}) | pts={total_points} | win={file_window_samples} pts")
 
                 if file_window_samples < 100 or total_points < file_window_samples:
                     self._log("  - ERRO: Janela inviavel para TDAF. Minimo 100 pts. Pulando arquivo.")
                     continue
 
                 if status_callback:
-                    status_callback(f"Arquivo {i+1}/{total_files}: {filename} (filtragem e espectro P0-P5...)")
+                    status_callback(f"Arquivo {i+1}/{total_files}: {filename} (filtragem, P0-P5 e 1/f...)")
 
                 filtered_signal = apply_filters(raw_signal, file_fs, self.notch_freq)
                 df_filtered = pd.DataFrame({signal_column_name: filtered_signal})
@@ -538,7 +685,6 @@ class SignalProcessor:
                 if num_windows <= 0:
                     continue
 
-                # 1) Pre-calculo em lote (GPU CUDA / CPU vetorizado) de Raw, FFT, Multitaper PSD e Bandas P0-P5
                 trimmed = np.ascontiguousarray(
                     filtered_signal[:num_windows * file_window_samples], dtype=np.float64
                 )
@@ -557,7 +703,6 @@ class SignalProcessor:
                 if self.stop_event and self.stop_event.is_set():
                     break
 
-                # 2) Extracao paralela de caracteristicas nao-lineares por janela (CUDA + Numba multi-core)
                 features_list = [None] * num_windows
 
                 def _process_window(w_idx):
@@ -579,6 +724,8 @@ class SignalProcessor:
                     }
                     for bname in PLANT_BAND_NAMES:
                         pre[f'Bandpower_{bname}'] = float(bandpower_batch[f'Bandpower_{bname}'][w_idx])
+                    for ac in APERIODIC_COLS:
+                        pre[ac] = float(bandpower_batch[ac][w_idx])
 
                     feats = calculate_features(
                         windows_2d[w_idx], file_fs, self._log,
@@ -636,49 +783,57 @@ class SignalProcessor:
                 if not df_filtered.empty:
                     df_filtered.to_csv(self.paths["filtered"] / class_name / f"filtered_{filename}", index=False)
 
-                # --- APLICACAO DO Z-SCORE INTRA-PLANTA (BASELINE) E CORRECAO DO Z=0 ---
+                # --- NORMALIZACAO INTRA-PLANTA: DELTA-dB (P0-P5) + Z-SCORE (BASELINE) ---
                 if features_list:
                     df_features = pd.DataFrame(features_list)
-
-                    # Filtra os dados da Baseline
                     baseline_data = df_features[df_features['minute'] <= self.baseline_minutes]
 
-                    # Normalizacao escalar global baseada estritamente no periodo da baseline
                     if not baseline_data.empty:
-                        numeric_cols = df_features.select_dtypes(include=[np.number]).columns
+                        # 1) Delta-dB intra-planta para Bandpower P0-P5 (elimina variancia de impedancia 10-100x)
+                        for bname in PLANT_BAND_NAMES:
+                            bcol = f"Bandpower_{bname}"
+                            if bcol in df_features.columns:
+                                b_vals = np.maximum(pd.to_numeric(df_features[bcol], errors='coerce').to_numpy(dtype=np.float64), 1e-30)
+                                log_p = np.log10(b_vals)
+                                base_vals = np.maximum(pd.to_numeric(baseline_data[bcol], errors='coerce').to_numpy(dtype=np.float64), 1e-30)
+                                base_log_mean = float(np.nanmean(np.log10(base_vals)))
+                                if np.isfinite(base_log_mean):
+                                    df_features[f"{bcol}_dB"] = 10.0 * (log_p - base_log_mean)
+                                else:
+                                    df_features[f"{bcol}_dB"] = 0.0
+
+                        # 2) Z-Score escalar global baseado estritamente no periodo da baseline
+                        base_num_cols = [
+                            c for c in df_features.select_dtypes(include=[np.number]).columns
+                            if c != 'minute' and not c.endswith('_dB')
+                        ]
                         epsilon = 1e-8
-                        for col in numeric_cols:
-                            if col != 'minute':
-                                mu = baseline_data[col].mean()
-                                sigma = baseline_data[col].std(ddof=1)
+                        for col in base_num_cols:
+                            mu = baseline_data[col].mean()
+                            sigma = baseline_data[col].std(ddof=1)
+                            if pd.isna(mu):
+                                mu = 0.0
+                            if pd.isna(sigma) or sigma == 0:
+                                sigma = 0.0
+                            col_data = df_features[col].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                            df_features[f"{col}_Z"] = (col_data - mu) / (sigma + epsilon)
+                            df_features[f"{col}_Z"] = df_features[f"{col}_Z"].replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
-                                if pd.isna(mu):
-                                    mu = 0.0
-                                if pd.isna(sigma) or sigma == 0:
-                                    sigma = 0.0
-
-                                col_data = df_features[col].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                                df_features[f"{col}_Z"] = (col_data - mu) / (sigma + epsilon)
-                                df_features[f"{col}_Z"] = df_features[f"{col}_Z"].replace([np.inf, -np.inf], 0.0).fillna(0.0)
-
-                    # Limpeza das colunas numericas brutas contra Infs antes de salvar
                     num_feat_cols = df_features.select_dtypes(include=[np.number]).columns
                     df_features[num_feat_cols] = df_features[num_feat_cols].replace([np.inf, -np.inf], np.nan)
 
                     output_features_path = self.paths["features"] / class_name / f"features_{Path(filename).stem}.csv"
                     self._log(f"Saving df_features shape {df_features.shape} to {output_features_path}")
                     df_features.to_csv(output_features_path, index=False)
-                # ---------------------------------------------------
 
                 progress_callback((i + 1) / total_files * 100.0)
 
             if self.stop_event and self.stop_event.is_set():
                 return
 
-            # --- PROCESSAMENTO MULTI-CHANNEL (COERENCIA) ---
+            # --- PROCESSAMENTO MULTI-CHANNEL (SINCRONIA ESPACIAL E COERENCIA P1-P5) ---
             if self.topology == "Multi-Channel":
                 self._extract_multichannel_features()
-            # -----------------------------------------------
 
             self._aggregate_class_features()
         except Exception as e:
@@ -689,26 +844,146 @@ class SignalProcessor:
             cuda_backend.release_gpu_memory()
 
     def _extract_multichannel_features(self):
-        """Agrupa arquivos da mesma planta para calcular Sincronia e Coerencia."""
-        self._log("Iniciando varredura Multi-Channel (Coerencia de Fase)...")
+        """Calcula sincronia espacial (Correlacao, Cross-Correlation com lag e Coerencia P1-P5) entre canais da mesma planta."""
+        import itertools
+        self._log("Iniciando calculo Multi-Channel (Sincronia e Coerencia Espectral P1-P5)...")
+
         for class_name in self.classes:
             filtered_dir = self.paths["filtered"] / class_name
-            files = glob.glob(str(filtered_dir / "filtered_*.csv"))
+            files = sorted(glob.glob(str(filtered_dir / "filtered_*.csv")))
 
-            groups = {}
+            # Agrupa arquivos da mesma planta extraindo identificador do canal (C1, C2, ...)
+            groups: dict[str, list[tuple[str, str]]] = {}
+            parsed_entries: list[tuple[str, str, str, str]] = []
             for f in files:
-                name = Path(f).name
-                match = re.search(r"(.*)_C\d+_(.*)", name)
-                if match:
-                    root = f"{match.group(1)}_{match.group(2)}"
-                    if root not in groups:
-                        groups[root] = []
-                    groups[root].append(f)
-
-            for root, group_files in groups.items():
-                if len(group_files) < 2:
+                stem = Path(f).stem
+                if stem.startswith("filtered_"):
+                    stem = stem[len("filtered_"):]
+                # 1) Padrao Lacev-App-Cap: <run>_<C1[_Label]>[_part001]_<YYYYMMDD_HHMMSS>
+                m_cap = re.match(r"^(.*?)_(C\d+(?:_[A-Za-z][A-Za-z0-9-]*)?)(?:_(part\d+))?_(\d{8}_\d{6})$", stem, re.IGNORECASE)
+                if m_cap:
+                    part = f"_{m_cap.group(3)}" if m_cap.group(3) else ""
+                    root_key = f"{m_cap.group(1)}{part}_{m_cap.group(4)}"
+                    ch_tag = m_cap.group(2)
+                    parsed_entries.append((root_key, m_cap.group(1), ch_tag, f))
                     continue
-                self._log(f"Calculando sincronia espacial para a raiz vegetal: {root}")
+                # 2) Padrao generico: <prefix>_<C1[_label]>[_<suffix>]
+                m_gen = re.match(r"^(.*?)_(C\d+)(?:_(.*))?$", stem, re.IGNORECASE)
+                if m_gen:
+                    prefix = m_gen.group(1)
+                    ch_tag = m_gen.group(2)
+                    suffix = m_gen.group(3) or ""
+                    root_key = f"{prefix}_{suffix}" if suffix else prefix
+                    parsed_entries.append((root_key, prefix, ch_tag, f))
+
+            for root_key, _prefix, ch_tag, f in parsed_entries:
+                groups.setdefault(root_key, []).append((ch_tag, f))
+
+            # Fallback: se sufixos diferirem entre canais da mesma planta (ex: _Leaf vs _Stem ou _rep1 vs _rep2),
+            # reagrupa solitarios pelo prefixo antes de _C\d+ desde que os canais (C1, C2...) sejam distintos
+            singleton_by_prefix: dict[str, list[tuple[str, str, str]]] = {}
+            for root_key, prefix, ch_tag, f in parsed_entries:
+                if len(groups.get(root_key, [])) < 2:
+                    singleton_by_prefix.setdefault(prefix, []).append((root_key, ch_tag, f))
+            for prefix, items in singleton_by_prefix.items():
+                distinct_chs = {re.match(r"^(C\d+)", ch, re.IGNORECASE).group(1).upper() for _, ch, _ in items}
+                if len(items) >= 2 and len(distinct_chs) >= 2:
+                    for rk, _, _ in items:
+                        groups.pop(rk, None)
+                    groups[prefix] = [(ch, f) for _, ch, f in items]
+
+            class_sync_dfs = []
+            for root_key, ch_entries in groups.items():
+                if len(ch_entries) < 2:
+                    continue
+                self._log(f"  - Calculando sincronia espacial ({len(ch_entries)} canais) para: {root_key}")
+
+                ch_signals: dict[str, np.ndarray] = {}
+                est_fs = None
+                for ch_tag, fpath in ch_entries:
+                    try:
+                        df_c = pd.read_csv(fpath)
+                        arr = pd.to_numeric(df_c.iloc[:, 0], errors='coerce').dropna().to_numpy(dtype=np.float64)
+                        if arr.size >= 100:
+                            ch_signals[ch_tag] = arr
+                            orig_name = Path(fpath).name.replace("filtered_", "", 1)
+                            if est_fs is None:
+                                est_fs = self._file_fs_map.get(f"{class_name}/{orig_name}")
+                    except Exception:
+                        continue
+
+                if len(ch_signals) < 2:
+                    continue
+
+                min_len = min(a.size for a in ch_signals.values())
+                if est_fs is None or est_fs <= 0:
+                    est_fs = min_len / (self.total_time_minutes * 60.0)
+                win_n = int(self.window_minutes * 60.0 * est_fs)
+                if win_n < 64 or min_len < win_n:
+                    continue
+
+                num_w = min_len // win_n
+                rows = []
+                ch_keys = sorted(ch_signals.keys())
+                for c1, c2 in itertools.combinations(ch_keys, 2):
+                    s1 = ch_signals[c1][:num_w * win_n]
+                    s2 = ch_signals[c2][:num_w * win_n]
+                    max_lag_n = min(win_n // 4, int(round(10.0 * est_fs)))
+                    for w in range(num_w):
+                        x = s1[w * win_n:(w + 1) * win_n]
+                        y = s2[w * win_n:(w + 1) * win_n]
+                        xm = x - np.mean(x)
+                        ym = y - np.mean(y)
+                        sx = float(np.std(xm))
+                        sy = float(np.std(ym))
+                        if sx > 1e-12 and sy > 1e-12:
+                            r0 = float(np.dot(xm, ym) / (win_n * sx * sy))
+                            # Cross-correlation otimizada via FFT para lag de direcionalidade
+                            nfft_xc = 1 << int(np.ceil(np.log2(2 * win_n - 1)))
+                            xc = np.fft.irfft(rfft(xm, n=nfft_xc) * np.conj(rfft(ym, n=nfft_xc)), n=nfft_xc)
+                            xc = xc / (win_n * sx * sy)
+                            lags_pos = xc[:max_lag_n + 1]
+                            lags_neg = xc[-max_lag_n:] if max_lag_n > 0 else np.empty(0)
+                            all_xc = np.concatenate([lags_neg, lags_pos])
+                            all_lags = np.arange(-max_lag_n, max_lag_n + 1)
+                            best_i = int(np.argmax(np.abs(all_xc)))
+                            max_xcorr = float(all_xc[best_i])
+                            lag_s = float(all_lags[best_i] / est_fs)
+                        else:
+                            r0, max_xcorr, lag_s = np.nan, np.nan, np.nan
+
+                        row = {
+                            "minute": (w + 1) * self.window_minutes,
+                            "plant_root": root_key,
+                            "pair": f"{c1}_vs_{c2}",
+                            "Sync_r": r0,
+                            "Sync_max_xcorr": max_xcorr,
+                            "Sync_lag_s": lag_s,
+                        }
+                        # Coerencia espectral por banda P1-P5
+                        try:
+                            nper = min(win_n, max(64, int(round(min(60.0, self.window_minutes * 30.0) * est_fs))))
+                            fc, cxy = coherence(x, y, fs=est_fs, nperseg=nper)
+                            for bname in ('P1', 'P2', 'P3', 'P4', 'P5'):
+                                fl, fh = PLANT_BANDS[bname]
+                                bmask = (fc >= fl) & (fc <= fh)
+                                row[f"Coh_{bname}"] = float(np.nanmean(cxy[bmask])) if np.any(bmask) else np.nan
+                        except Exception:
+                            for bname in ('P1', 'P2', 'P3', 'P4', 'P5'):
+                                row[f"Coh_{bname}"] = np.nan
+                        rows.append(row)
+
+                if rows:
+                    df_sync = pd.DataFrame(rows)
+                    out_p = self.paths["features"] / class_name / f"multichannel_synchrony_{Path(root_key).stem}.csv"
+                    df_sync.to_csv(out_p, index=False)
+                    class_sync_dfs.append(df_sync)
+
+            if class_sync_dfs:
+                df_all_sync = pd.concat(class_sync_dfs, ignore_index=True)
+                out_cls = self.paths["features"] / f"multichannel_synchrony_{class_name}.csv"
+                df_all_sync.to_csv(out_cls, index=False)
+                self._log(f"Multi-Channel synchrony saved to: {out_cls}")
 
     def _aggregate_class_features(self):
         self._log("Aggregating all feature data per class...")

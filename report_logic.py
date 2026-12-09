@@ -69,10 +69,12 @@ class TimeSeriesClusterTest:
         n1 = np.sum(~np.isnan(g1), axis=0)
         n2 = np.sum(~np.isnan(g2), axis=0)
 
-        m1 = np.nanmean(g1, axis=0)
-        m2 = np.nanmean(g2, axis=0)
-        v1 = np.nanvar(g1, axis=0, ddof=1)
-        v2 = np.nanvar(g2, axis=0, ddof=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            m1 = np.nanmean(g1, axis=0)
+            m2 = np.nanmean(g2, axis=0)
+            v1 = np.nanvar(g1, axis=0, ddof=1)
+            v2 = np.nanvar(g2, axis=0, ddof=1)
 
         pooled_se = np.sqrt(v1 / np.maximum(n1, 1) + v2 / np.maximum(n2, 1))
         pooled_se = np.where(pooled_se == 0, 1e-10, pooled_se)
@@ -95,8 +97,10 @@ class TimeSeriesClusterTest:
         """One-Way ANOVA computed column-wise across multiple group matrices (vectorized)."""
         k = len(groups_list)
         n_g = np.array([np.sum(~np.isnan(g), axis=0) for g in groups_list])
-        m_g = np.array([np.nanmean(g, axis=0) for g in groups_list])
-        v_g = np.array([np.nanvar(g, axis=0, ddof=1) for g in groups_list])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            m_g = np.array([np.nanmean(g, axis=0) for g in groups_list])
+            v_g = np.array([np.nanvar(g, axis=0, ddof=1) for g in groups_list])
 
         total_n = np.sum(n_g, axis=0)
         total_n_safe = np.where(total_n == 0, 1, total_n)
@@ -1007,6 +1011,36 @@ def generate_html_report(base_path, experiment_description, gui_log_callback, us
         if not comparison_df_transposed.empty else ""
     )
 
+    # Exporta matrizes compactas de replicas por metrica/classe para CPT exato em tempo real
+    # no navegador para QUALQUER subconjunto arbitrario de classes (mesmo com 5+ ou 14+ classes)
+    max_cpt_grid_pts = 160
+    if len(target_grid) > max_cpt_grid_pts:
+        cpt_idx = np.linspace(0, len(target_grid) - 1, max_cpt_grid_pts, dtype=int)
+    else:
+        cpt_idx = np.arange(len(target_grid), dtype=int)
+    cpt_export_grid = [round(float(target_grid[i]), 3) for i in cpt_idx]
+    cpt_export_series = {}
+    for col, cls_map in resampled_by_col_class.items():
+        if len(cls_map) < 2:
+            continue
+        col_out = {}
+        for c_name, mat in cls_map.items():
+            sub_mat = mat[:, cpt_idx]
+            rows_clean = []
+            for r_vec in sub_mat:
+                rows_clean.append([
+                    None if (not np.isfinite(v) or abs(float(v)) > _MAX_SAFE_ABS) else float(f"{float(v):.5g}")
+                    for v in r_vec
+                ])
+            col_out[c_name] = rows_clean
+        cpt_export_series[col] = col_out
+
+    cpt_replicate_series = {
+        "grid": cpt_export_grid,
+        "min_replicates": int(min_reps),
+        "series": cpt_export_series,
+    }
+
     report_data = {
         "schema_version": "4.2",
         "classes": classes,
@@ -1019,6 +1053,7 @@ def generate_html_report(base_path, experiment_description, gui_log_callback, us
         "charts": features_json_data,
         "cluster_analysis": global_sub.get("cluster_analysis", {}),
         "subset_analyses": subset_analyses,
+        "cpt_replicate_series": cpt_replicate_series,
         "summary_means": summary_means_dict,
         "pairwise_stats": pairwise_stats_structured,
         "experiment_events": experiment_events,
